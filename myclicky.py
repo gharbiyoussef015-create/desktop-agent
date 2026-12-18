@@ -739,15 +739,42 @@ def _ocr_locate(target, clean_b64):
                     s = 85
                 else:
                     continue
-                x0 = min(w[1] for w in ws[i:j + 1]); y0 = min(w[2] for w in ws[i:j + 1])
-                x1 = max(w[1] + w[3] for w in ws[i:j + 1]); y1 = max(w[2] + w[4] for w in ws[i:j + 1])
+                seq_words = [w for w in ws[i:j + 1] if _normalize_name(w[0])]
+                if not seq_words:
+                    continue
+                x0 = min(w[1] for w in seq_words); y0 = min(w[2] for w in seq_words)
+                x1 = max(w[1] + w[3] for w in seq_words); y1 = max(w[2] + w[4] for w in seq_words)
                 cand = (s, ((x0 + x1) / 2) / img_w, ((y0 + y1) / 2) / img_h,
-                        " ".join(w[0] for w in ws[i:j + 1])[:40])
+                        " ".join(w[0] for w in seq_words)[:40])
                 if best is None or cand[0] > best[0]:
                     best = cand
     if best is None:
         return None
     return (best[1], best[2], best[3])
+
+
+def _ocr_refine(clean_b64, target, coarse):
+    """Zoom-crop around an OCR coarse point and OCR the crop for a tighter center."""
+    img = Image.open(io.BytesIO(base64.b64decode(clean_b64)))
+    px, py = int(coarse[0] * img.width), int(coarse[1] * img.height)
+    half = 250
+    left = max(0, min(img.width - 2 * half, px - half))
+    top = max(0, min(img.height - 2 * half, py - half))
+    crop = img.crop((left, top, left + 2 * half, top + 2 * half))
+    buf = io.BytesIO()
+    crop.save(buf, format="PNG")
+    crop_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    r = _ocr_locate(target, crop_b64)
+    if not r:
+        return coarse
+    gx = (left + r[0] * crop.width) / img.width
+    gy = (top + r[1] * crop.height) / img.height
+    # Guard: if the crop matched a DIFFERENT occurrence of the phrase (e.g.
+    # the same words quoted in a chat window), its jump will be large —
+    # reject it and keep the coarse point.
+    if abs(gx - coarse[0]) * img.width > 150 or abs(gy - coarse[1]) * img.height > 150:
+        return coarse
+    return (gx, gy, r[2])
 
 
 def _find_known_path(query):
@@ -1545,6 +1572,11 @@ class MyClickyHybrid:
             if not point:
                 try:
                     point = _ocr_locate(target, clean_b64)   # resolver 2: OCR text
+                    if point:   # zoom-crop re-read tightens small-text centers
+                        try:
+                            point = _ocr_refine(clean_b64, target, point)
+                        except Exception:
+                            pass
                 except Exception:
                     point = None
 
