@@ -1,0 +1,18 @@
+# Virtual environment (recreate with: python -m venv .venv)
+.venv/
+
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+
+# Local test artifacts
+_test_*.py
+_*_check*.png
+comparison-*
+comparison_*
+
+# Secrets / OS junk
+.env
+Thumbs.db
+Desktop.ini
+.DS_Store

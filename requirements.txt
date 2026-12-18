@@ -1,0 +1,4 @@
+mss>=9.0
+Pillow
+requests>=2.31
+pyautogui

@@ -1,0 +1,118 @@
+# My-Clicky — a local AI desktop assistant
+
+A HeyClicky-style AI buddy that lives on your Windows PC, built to run
+**100% locally and free**: no cloud AI, no subscription, no account.
+Screenshots only ever go to Ollama on `localhost`.
+
+Type **one command** in the box and press **Enter** (or ▶ Do it) — he
+decides from your verbs:
+
+```
+open Brave; click the search bar; type wassup
+explain this code
+aim at the green + button
+launch VS Code; wait 3; click the Explorer icon
+```
+
+## Features
+
+- 👀 **See & answer** — press `Ctrl+Alt+C` anywhere (or any question in the
+  box): screenshot → local vision model → answer in a small always-on-top
+  window, with follow-up memory about the same screenshot.
+- 🎯 **Point** — asks the model *where* something is (a labelled grid is
+  drawn on the screenshot for it to read, then a zoomed crop refines the
+  aim) and draws a red target circle right on your screen.
+- 🖱️ **Click** — same aiming, then a click. Default safety gate: a red
+  circle plus in-window **✅ Yes / ❌ No** buttons (Yes has keyboard focus).
+  Untick **Confirm clicks** for ⚡ auto-click mode (failsafe: slam the mouse
+  to the top-left corner to abort). `open …` targets double-click.
+- ▶️ **Multi-step Tasks** — `;`-separated orders run in sequence, each step
+  re-screenshotting and re-aiming: `click`, `open`, `point`, `wait`,
+  `type`, `key`, `launch`.
+- 🚀 **Launch apps by name** — `launch Brave` / `open VS Code` opens (or
+  focuses, if already open) the app through Windows itself: Start Menu
+  shortcuts → PATH → App Paths registry → URL protocols. No icon-hunting.
+- ⏹ **Stop task** aborts a running sequence instantly.
+
+## Requirements
+
+- Windows 10/11
+- Python 3.10+
+- [Ollama](https://ollama.com) running locally, with a vision model:
+
+```powershell
+ollama pull qwen3.5:4b
+```
+
+## Setup & run
+
+```powershell
+# 1. Clone/download this repo, then enter the folder
+cd my-clicky
+
+# 2. Virtual environment + dependencies
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+
+# 3. Run (pythonw = no console window)
+.\.venv\Scripts\pythonw.exe myclicky.py
+```
+
+> PowerShell execution-policy error on Activate? Either run
+> `Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned`
+> once, or just call `.\.venv\Scripts\python.exe myclicky.py` directly.
+> (Any path works as long as the venv's Python, with the deps installed,
+> is the one running the app.)
+
+## How it works
+
+```
+You type / hotkey
+  → 📸 screenshot (mss; window hides itself first)
+  → 🧠 local vision model via Ollama (localhost only)
+  → 💬 answer in the floating window
+     🎯 point: grid overlay → coarse locate → 600×600 crop refine → marker
+     🖱️ click: same aiming, your confirmation, then pyautogui clicks
+     🚀 launch: Windows Start Menu / PATH / registry / protocol lookup
+  → 💾 conversation kept in memory for follow-ups
+```
+
+- **Eyes:** `mss` screenshots, Pillow downscaling for talk mode, full
+  resolution for aiming.
+- **Brain:** Ollama (`qwen3.5:4b` default, `think: false`, `keep_alive` so
+  the model stays loaded). Any Ollama vision model can be swapped in by
+  editing `MODEL` at the top of `myclicky.py`.
+- **Hands:** `pyautogui` mouse/keyboard, a fullscreen transparent marker
+  window for pointing, Windows shell launching for apps.
+- **Router:** deterministic keyword parsing (no extra model call) —
+  `explain/what's this` → ask · `aim/point/show me/where is` → point ·
+  `click/tap/press` → click · `open/go to <app>` → launch by name ·
+  `open <folder/icon>` → double-click · `;`-chains → Task runner.
+
+## Safety & privacy
+
+- Screenshots are only taken when **you** press the hotkey or a command,
+  and only sent to Ollama on your own machine. No cloud, no telemetry.
+- Clicks (non-auto mode) and task steps are gated by the in-window
+  ✅/❌ confirmation; **⏹ Stop task** and the pyautogui top-left-corner
+  failsafe abort immediately.
+- This is experimental automation: a local model's aim is approximate.
+  Verify the red circle before confirming clicks, especially in
+  ⚡ auto-click mode. Never point it at password/payment screens.
+
+## Project layout
+
+```
+my-clicky/
+├── myclicky.py        # the whole app (single file)
+├── requirements.txt
+├── LICENSE            # MIT
+├── .gitignore
+└── docs/
+    └── PHASE1_BRIEF.md  # original Phase-1 spec this project grew from
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE). Copyright © 2026 Youssef Gharbi.

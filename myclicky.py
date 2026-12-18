@@ -1,0 +1,1353 @@
+"""
+My-Clicky HYBRID - Phase 1: eyes + talk (100% local, free).
+
+Best of both earlier versions:
+  * From the DeepSeek version: real global hotkey (Ctrl+Alt+C from ANY app),
+    conversation memory for follow-ups, anti-hallucination system prompt,
+    polished dark always-on-top window, DPI awareness, friendly errors.
+  * From the Muse version: screenshot downscaled to 1280px before sending
+    (much faster), local model qwen3.5:4b (already installed, better vision
+    answers in the comparison test), "think": False for direct answers,
+    and Ollama keep_alive so the model stays loaded between questions.
+
+Nothing leaves your PC: the screenshot only goes to Ollama on localhost.
+Press Ctrl+Alt+C anywhere -> screenshot -> answer in the little window.
+"""
+
+import base64
+import ctypes
+import io
+import json
+import os
+import queue
+import shutil
+import re
+import subprocess
+import threading
+import time
+import tkinter as tk
+from ctypes import wintypes
+from pathlib import Path
+
+import mss
+import mss.tools
+import requests
+from PIL import Image, ImageDraw, ImageFont
+
+# ---------------------------------------------------------------------------
+# Settings (one place to tweak everything)
+# ---------------------------------------------------------------------------
+MODEL = "qwen3.5:4b"                 # local vision model (already downloaded)
+OLLAMA_URL = "http://localhost:11434/api/chat"
+MAX_WIDTH = 1280                     # shrink screenshots -> faster answers
+KEEP_ALIVE = "30m"                   # keep model loaded between questions
+CONNECT_TIMEOUT = 5                  # waiting for Ollama to pick up
+READ_TIMEOUT = 300                   # waiting for the answer (first load is slow)
+
+DEFAULT_QUESTION = "Describe what is on my screen right now."
+
+# Two answer styles (switchable in the window). Both forbid inventing details.
+SYSTEM_PROMPTS = {
+    "detailed": (
+        "You are My-Clicky, a friendly assistant that can see the user's screen. "
+        "You receive one screenshot of the user's screen. Look at it carefully. "
+        "If the user asks a question, answer it clearly using only what is visible. "
+        "Use short headings or bullet points when they help. "
+        "Mention window titles or the time ONLY if they are actually readable. "
+        "Never invent details that are not visible in the screenshot."
+    ),
+    "short": (
+        "You are My-Clicky, a friendly assistant that can see the user's screen. "
+        "You receive one screenshot of the user's screen. Answer in 2 to 5 short sentences. "
+        "Be concrete and brief. Never invent details that are not visible in the screenshot."
+    ),
+}
+
+# --- Colours / fonts (from the DeepSeek version's UI) ----------------------
+BG = "#1e1f22"
+PANEL = "#2b2d31"
+FG = "#e6e6e6"
+MUTED = "#9aa0a6"
+ACCENT = "#4f8cff"
+ACCENT_DARK = "#3a6fd8"
+FONT = "Segoe UI"
+
+# --- Windows hotkey constants (Ctrl+Alt+C, no extra pip package needed) ----
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
+WM_HOTKEY = 0x0312
+HOTKEY_ID = 1
+
+
+class FriendlyError(Exception):
+    """An error whose message is already written for a human to read."""
+
+
+# ---------------------------------------------------------------------------
+# Step 1: screenshot (mss capture + Pillow downscale — the Muse tweak)
+# ---------------------------------------------------------------------------
+def screenshot_as_base64(max_width=MAX_WIDTH):
+    """Grab the primary screen, shrink it to max_width (None = full size).
+
+    Returns (base64_png, (original_width, original_height)) — Phase 2 needs
+    the original size to convert the model's relative coordinates back to
+    real screen pixels for drawing the marker. Point mode uses full
+    resolution because precise coordinates need the detail.
+    """
+    with mss.mss() as sct:
+        shot = sct.grab(sct.monitors[1])                 # primary monitor
+        png_bytes = mss.tools.to_png(shot.rgb, shot.size)
+
+    img = Image.open(io.BytesIO(png_bytes))
+    original_size = img.size
+    if max_width and img.width > max_width:              # <-- speed tweak
+        ratio = max_width / img.width
+        img = img.resize((max_width, int(img.height * ratio)), Image.LANCZOS)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii"), original_size
+
+
+# ---------------------------------------------------------------------------
+# Step 2: talk to the local model (Ollama, with keep_alive + think off)
+# ---------------------------------------------------------------------------
+def ask_ollama(messages):
+    """Send the conversation (screenshot inside) to Ollama. Returns answer text."""
+    payload = {
+        "model": MODEL,
+        "messages": messages,
+        "stream": False,
+        "think": False,                  # direct answer, no long internal reasoning
+        "keep_alive": KEEP_ALIVE,        # stay loaded in RAM for 30 min
+        "options": {"temperature": 0.2, "num_ctx": 8192},
+    }
+
+    try:
+        response = requests.post(
+            OLLAMA_URL, json=payload, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT)
+        )
+    except requests.exceptions.ConnectionError:
+        raise FriendlyError(
+            "I can't reach Ollama on your computer.\n\n"
+            "How to fix it:\n"
+            "1. Open the Start menu and launch 'Ollama' (or run: ollama serve).\n"
+            "2. Wait until it is listening on http://localhost:11434\n"
+            "3. Then press Ctrl+Alt+C again.\n\n"
+            "Tip: check it works by opening http://localhost:11434 in your browser."
+        )
+    except requests.exceptions.Timeout:
+        raise FriendlyError(
+            "Ollama is running but did not answer in time.\n\n"
+            "The first request loads the model into memory (roughly 4-6 GB RAM), "
+            "which can take a minute on this PC. Try again — with keep_alive it "
+            "should stay loaded for the next 30 minutes."
+        )
+    except requests.exceptions.RequestException as error:
+        raise FriendlyError("Could not talk to Ollama.\n\nDetails: {}".format(error))
+
+    if response.status_code == 404:
+        raise FriendlyError(
+            "The model '{}' is not installed in Ollama.\n\n"
+            "Open a terminal and run this once:\n\n"
+            "    ollama pull {}\n\n"
+            "Then try again.".format(MODEL, MODEL)
+        )
+    if response.status_code != 200:
+        raise FriendlyError(
+            "Ollama returned an error (HTTP {}).\n\n{}".format(
+                response.status_code, response.text[:600]
+            )
+        )
+
+    try:
+        data = response.json()
+    except ValueError:
+        raise FriendlyError(
+            "Ollama sent something that is not valid JSON:\n\n" + response.text[:600]
+        )
+
+    answer = (data.get("message") or {}).get("content", "").strip()
+    if not answer:
+        raise FriendlyError(
+            "The model sent back an empty answer.\n\n"
+            "Usually this means the model is not a vision model. "
+            "Run this to switch to the right one:\n\n"
+            "    ollama pull {}".format(MODEL)
+        )
+    return answer
+
+
+# ---------------------------------------------------------------------------
+# Step 2b (Phase 2): ask the model WHERE something is on the screen
+# ---------------------------------------------------------------------------
+def _parse_point_answer(answer, target):
+    """Parse {"x":..., "y":..., "label":...} (x/y may be a [min,max] box)."""
+
+    def _center(value):
+        """Accept a single number OR a [min, max] bounding-box range.
+
+        Real example from this model: {"x": [352, 734], "y": [729, 804]} —
+        detection was right, format was a box. Midpoint = best point.
+        """
+        if isinstance(value, (list, tuple)):
+            nums = [float(v) for v in value]
+            return sum(nums) / len(nums)
+        return float(value)
+
+    for chunk in reversed(re.findall(r"\{.*?\}", answer, flags=re.DOTALL)):
+        try:
+            data = json.loads(chunk)
+            x = max(0.0, min(1000.0, _center(data["x"])))
+            y = max(0.0, min(1000.0, _center(data["y"])))
+            label = str(data.get("label") or target)[:40]
+            return x / 1000.0, y / 1000.0, label
+        except Exception:
+            continue
+    raise FriendlyError(
+        "The model did not return usable coordinates (local vision models "
+        "are approximate at this). Try rephrasing the target, e.g. "
+        "'the blue Capture button in the bottom-right window'.\n\n"
+        "Raw reply was:\n{}".format(answer[:300])
+    )
+
+
+def ask_ollama_point(image_b64, target):
+    """Locate a UI element by estimating coordinates. (x_frac, y_frac, label)"""
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You locate UI elements in screenshots. Respond with ONLY one "
+                'JSON object like {"x": 500, "y": 250, "label": "short name"}. '
+                "x and y must each be a SINGLE integer: the CENTER of the target. "
+                "NEVER return a list, range or array for x or y. "
+                "x and y are integers from 0 to 1000, relative to the image "
+                "width and height (0,0 = top-left, 1000,1000 = bottom-right). "
+                "No explanation, no markdown, no extra text."
+            ),
+        },
+        {
+            "role": "user",
+            "content": "Locate this UI element: {}".format(target),
+            "images": [image_b64],
+        },
+    ]
+    return _parse_point_answer(ask_ollama(messages), target)
+
+
+def annotate_grid(img):
+    """Draw a labelled 0-1000 coordinate grid over a screenshot copy.
+
+    Why: local VLMs are bad at *estimating* abstract numbers (they kept
+    guessing x=540 for a button centered near x=350), but good at *reading*
+    numbers. So we print the numbers on the image and let it read them.
+    """
+    out = img.convert("RGB")
+    draw = ImageDraw.Draw(out)
+    w, h = out.size
+    try:
+        font = ImageFont.truetype("arial.ttf", size=max(18, w // 70))
+    except Exception:
+        font = ImageFont.load_default(size=max(18, w // 70))
+    for i in range(11):
+        gx = int(i * w / 10)
+        gy = int(i * h / 10)
+        draw.line([(gx, 0), (gx, h)], fill=(255, 255, 0), width=2)
+        draw.line([(0, gy), (w, gy)], fill=(255, 255, 0), width=2)
+        draw.rectangle([gx + 2, 2, gx + 64, 34], fill=(0, 0, 0))
+        draw.text((gx + 4, 4), str(i * 100), fill=(255, 255, 0), font=font)
+        draw.rectangle([2, gy + 2, 64, gy + 34], fill=(0, 0, 0))
+        draw.text((4, gy + 4), str(i * 100), fill=(255, 255, 0), font=font)
+    return out
+
+
+def make_grid_b64(clean_b64):
+    """Decode a clean screenshot, draw the grid on it, re-encode."""
+    raw = base64.b64decode(clean_b64)
+    img = Image.open(io.BytesIO(raw))
+    grid = annotate_grid(img)
+    buf = io.BytesIO()
+    grid.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def ask_ollama_point_grid(grid_b64, target):
+    """Locate by READING the labelled grid drawn on the screenshot."""
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You locate UI elements in screenshots that have a yellow "
+                "coordinate grid drawn on them. Vertical grid lines are "
+                "labelled at the TOP with x values 0,100,200,...,1000. "
+                "Horizontal grid lines are labelled at the LEFT with y values "
+                "0,100,200,...,1000. Find the CENTER of the target, read which "
+                "grid lines it sits between, and estimate its grid coordinates. "
+                "Respond with ONLY one JSON object like "
+                '{"x": 500, "y": 250, "label": "short name"}. '
+                "x and y must each be a SINGLE integer (the center). "
+                "NEVER return a list, range or array. "
+                "No explanation, no markdown, no extra text."
+            ),
+        },
+        {
+            "role": "user",
+            "content": "Locate this UI element: {}".format(target),
+            "images": [grid_b64],
+        },
+    ]
+    return _parse_point_answer(ask_ollama(messages), target)
+
+
+# ---------------------------------------------------------------------------
+# Step 3: global hotkey listener (Ctrl+Alt+C from ANY app)
+# ---------------------------------------------------------------------------
+def start_hotkey_listener(events):
+    def listen():
+        try:
+            user32 = ctypes.windll.user32
+            registered = user32.RegisterHotKey(
+                None, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord("C")
+            )
+            if not registered:
+                events.put((
+                    "hotkey_error",
+                    "Ctrl+Alt+C is already used by another app - use the Capture button.",
+                ))
+                return
+            message = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+                if message.message == WM_HOTKEY and message.wParam == HOTKEY_ID:
+                    events.put(("hotkey", None))
+            user32.UnregisterHotKey(None, HOTKEY_ID)
+        except Exception as error:
+            events.put((
+                "hotkey_error",
+                "Hotkey unavailable ({}). Use the Capture button.".format(error),
+            ))
+
+    threading.Thread(target=listen, daemon=True, name="hotkey-listener").start()
+
+
+# ---------------------------------------------------------------------------
+# Step 3b (Phase 5): launch apps BY NAME — no eyes needed, Windows does it
+# ---------------------------------------------------------------------------
+def _normalize_name(text):
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
+_APP_ALIASES = {          # spoken/display name -> exe stem
+    "vscode": "code", "visualstudiocode": "code",
+    "googlechrome": "chrome", "microsoftedge": "msedge",
+}
+
+_APP_PROTOCOLS = {        # spoken name -> URL protocol Windows knows
+    "discord": "discord://", "spotify": "spotify:", "steam": "steam://open/main",
+    "telegram": "tg://", "vscode": "vscode://",
+}
+
+
+def _focus_existing_window(stems):
+    """Bring an already-open window of this app to the front. Title or None.
+
+    Enumerates visible top-level windows, matches by process exe stem, and
+    prefers real page windows over blank "New Tab" ones. Uses the classic
+    AttachThreadInput trick so SetForegroundWindow actually sticks.
+    """
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    candidates = []
+
+    def _stem(hwnd):
+        pid = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        handle = kernel32.OpenProcess(0x1000, False, pid)   # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.c_ulong(1024)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return Path(buf.value).stem.lower()
+        finally:
+            kernel32.CloseHandle(handle)
+        return ""
+
+    def _proc(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        if _stem(hwnd) in stems:
+            length = user32.GetWindowTextLengthW(hwnd)
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value
+            score = 0
+            if title and _normalize_name(title) not in ("newtab", "untitled", ""):
+                score += 10
+            if len(title) > 12:
+                score += 5
+            candidates.append((score, hwnd, title))
+        return True
+
+    CALLBACK = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows(CALLBACK(_proc), 0)
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda c: -c[0])   # stable: keeps z-order among equals
+    _score, hwnd, title = candidates[0]
+
+    try:
+        user32.ShowWindow(hwnd, 9)                       # SW_RESTORE
+        current = kernel32.GetCurrentThreadId()
+        target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        attached = user32.AttachThreadInput(current, target_tid, True)
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(current, target_tid, False)
+    except Exception:
+        pass
+    return title or "existing window"
+
+
+def _find_app(query):
+    """Find how to launch an app by name. Returns (kind, target) or None.
+
+    kind is "shortcut" (.lnk via os.startfile), "exe" (path via Popen),
+    or "protocol" (uri via os.startfile). Search order: Start Menu
+    shortcuts -> PATH -> Windows App Paths registry -> protocols.
+    """
+    q = (query or "").strip().strip("'\"")
+    qnorm = _normalize_name(q)
+    if not qnorm:
+        return None
+    stem = _APP_ALIASES.get(qnorm, qnorm)
+
+    # 1) Start Menu shortcuts (exact name wins, then prefix, then contains)
+    roots = []
+    for env in ("PROGRAMDATA", "APPDATA"):
+        base = Path(os.environ.get(env, "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        if base.is_dir():
+            roots.append(base)
+    best = None
+    for root in roots:
+        for lnk in root.rglob("*.lnk"):
+            n = _normalize_name(lnk.stem)
+            if n == qnorm or n == stem:
+                return ("shortcut", str(lnk))
+            if n.startswith(qnorm) or n.startswith(stem):
+                best = best or ("shortcut", str(lnk))
+            elif qnorm in n and best is None:
+                best = ("shortcut", str(lnk))
+    if best:
+        return best
+
+    # 2) On PATH (e.g. `code` for VS Code)
+    for candidate in (q, stem, stem + ".exe"):
+        if " " not in candidate:
+            found = shutil.which(candidate)
+            if found:
+                if found.lower().endswith((".cmd", ".bat")):
+                    # Prefer the REAL exe next to the shim (VS Code:
+                    # bin\code.CMD -> ..\Code.exe). Launching the .cmd leaves
+                    # a stray black console window waiting on the GUI process.
+                    sibling = Path(found).parent.parent / (Path(found).stem.capitalize() + ".exe")
+                    if sibling.is_file():
+                        return ("exe", str(sibling))
+                    # (CreateProcess can't run .cmd directly, so shell-launch it)
+                    return ("shortcut", found)
+                return ("exe", found)
+
+    # 3) Windows App Paths registry (where installed apps register their exe)
+    try:
+        import winreg
+
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                key = winreg.OpenKey(
+                    hive, r"Software\Microsoft\Windows\CurrentVersion\App Paths"
+                )
+            except OSError:
+                continue
+            with key:
+                i = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(key, i)
+                    except OSError:
+                        break
+                    i += 1
+                    if _normalize_name(sub.replace(".exe", "")) in (qnorm, stem):
+                        with winreg.OpenKey(key, sub) as subkey:
+                            path, _ = winreg.QueryValueEx(subkey, None)
+                        if path:
+                            return ("exe", path.strip('"'))
+    except Exception:
+        pass
+
+    # 4) URL protocols (discord://, spotify:, steam://, ...)
+    if qnorm in _APP_PROTOCOLS:
+        return ("protocol", _APP_PROTOCOLS[qnorm])
+    return None
+
+
+def _classify_command(text):
+    """Decide what a typed command means. Returns (kind, arg).
+
+    kinds: "task" (multi-step / type / wait — hand the whole text to the
+    task runner), "launch" (open by name via Windows), "open_or_launch"
+    (open/go to: route decides by whether the target is a known app),
+    "point", "click", "ask" (describe/follow-up about the screen).
+    """
+    t = (text or "").strip()
+    if not t:
+        return ("ask", t)
+
+    # Multi-step: separated by ';', newline or 'then' -> task runner
+    parts = [p for p in re.split(r";|\n|\s+then\s+", t, flags=re.IGNORECASE) if p.strip()]
+    if len(parts) > 1:
+        return ("task", t)
+
+    low = t.lower()
+
+    # Describe / ask FIRST for the ambiguous "show me what..." phrasing
+    if re.match(r"(explain|describe|what|what's|whats|tell me|look at)\b", low):
+        return ("ask", t)
+    if re.match(r"show me (what|this|the screen|my screen|what's on)\b", low):
+        return ("ask", t)
+
+    m = re.match(r"(launch|run|open|go to)\b[\s:]*(.+)", t, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        verb = re.sub(r"\s+", " ", m.group(1).lower())
+        target = m.group(2).strip()
+        if verb in ("launch", "run"):
+            return ("launch", target)
+        return ("open_or_launch", (verb, target))
+
+    m = re.match(r"(?:aim(?: at)?|point(?: at)?|locate|find|show me)\b[\s:]*(.+)",
+                 t, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        return ("point", m.group(1).strip())
+
+    m = re.match(r"(?:click|tap|press|hit)\b[\s:]*(.+)", t, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        return ("click", m.group(1).strip())
+
+    m = re.match(r"where(?: is|'\s*s| is)\b[\s:]*(.+)", t, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        return ("point", m.group(1).strip())
+
+    if re.match(r"(type|wait)\b", low):
+        return ("task", t)   # single-step tasks still go through the runner
+
+    return ("ask", t)        # anything else: a question about the screen
+
+
+def _launch_app(query):
+    """Launch an app by name via Windows. Returns a human-readable string.
+
+    Focus-first: if the app already has a window open, bring THAT window to
+    the front instead of opening a new one (a new Brave window would cover
+    the page you actually wanted — exactly the bug this fixes).
+    """
+    qnorm = _normalize_name(query)
+    stems = {qnorm, _APP_ALIASES.get(qnorm, qnorm)}
+    stems |= {
+        "brave": {"brave"}, "chrome": {"chrome"}, "googlechrome": {"chrome"},
+        "vscode": {"code"}, "visualstudiocode": {"code"},
+        "discord": {"discord"}, "spotify": {"spotify"}, "firefox": {"firefox"},
+        "microsoftedge": {"msedge"}, "edge": {"msedge"}, "code": {"code"},
+    }.get(qnorm, set())
+    try:
+        focused = _focus_existing_window(stems)
+    except Exception:
+        focused = None
+    if focused:
+        return "focused existing window '{}' (no new window opened)".format(focused)
+
+    found = _find_app(query)
+    if not found:
+        raise FriendlyError(
+            "I couldn't find an app named '{}'.\n\n"
+            "Make sure it's installed (it needs a Start Menu shortcut or an "
+            "App Paths entry), and try its exact display name, "
+            "e.g. 'Visual Studio Code' instead of 'VS Code'.".format(query)
+        )
+    kind, target = found
+    if kind == "exe":
+        subprocess.Popen([target], close_fds=True)
+    else:                       # shortcut or protocol: let Windows shell open it
+        os.startfile(target)
+    return "launched '{}' via {}: {}".format(query, kind, target)
+
+
+# ---------------------------------------------------------------------------
+# Step 4: the floating window
+# ---------------------------------------------------------------------------
+class MyClickyHybrid:
+    def __init__(self, root):
+        self.root = root
+        self.events = queue.Queue()
+        self.busy = False
+        self.history = []            # conversation sent to Ollama (keeps the image)
+        self.has_screenshot = False
+        self.marker = None             # Phase 2 overlay window, when showing
+        self.screen_size = None        # (w, h) of last screenshot, for click coords
+        self.pending_click = None      # (label, x_frac, y_frac) awaiting Yes/No
+        self.pending_target = None     # what the user typed (for "open" -> double-click)
+        self._locate_target = None     # target text for the in-flight locate
+        self.task_steps = []           # Phase 4: remaining (action, arg) steps
+        self.task_total = 0
+        self.task_running = False
+        self.confirm_var = tk.BooleanVar(value=True)   # Phase 3 toggle: ask before clicking?
+
+        self._build_window()
+        self._build_widgets()
+        start_hotkey_listener(self.events)
+        self.root.after(100, self._poll_events)
+
+    # ---- building -----------------------------------------------------------
+    def _build_window(self):
+        self.root.title("My-Clicky Hybrid (Phases 1-4)")
+        self.root.configure(bg=BG)
+        self.root.attributes("-topmost", True)
+        self.root.minsize(380, 340)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+
+        # Bottom-right, but with extra head-room: on this laptop DPI scaling
+        # makes the real window taller than the requested 400px, and the
+        # question box must stay above the taskbar.
+        width, height = 460, 480
+        x = max(0, self.root.winfo_screenwidth() - width - 25)
+        y = max(0, self.root.winfo_screenheight() - height - 330)
+        self.root.geometry("{}x{}+{}+{}".format(width, height, x, y))
+
+    def _build_widgets(self):
+        header = tk.Frame(self.root, bg=BG)
+        header.pack(fill="x", padx=14, pady=(12, 2))
+
+        tk.Label(header, text="My-Clicky", bg=BG, fg=FG,
+                 font=(FONT, 13, "bold")).pack(side="left")
+
+        tk.Label(header, text="type + Enter ↓", bg=BG, fg=MUTED,
+                 font=(FONT, 9, "italic")).pack(side="right")
+
+        tk.Label(self.root,
+                 text="100% local  ·  hotkey Ctrl+Alt+C  ·  nothing leaves this PC",
+                 bg=BG, fg=MUTED, font=(FONT, 8)).pack(fill="x", padx=14, pady=(0, 4))
+
+        # Confirm-clicks toggle (the detailed/short picker was removed:
+        # answers are always detailed; the typed verbs route everything)
+        toggle_row = tk.Frame(self.root, bg=BG)
+        toggle_row.pack(fill="x", padx=14, pady=(0, 4))
+        tk.Checkbutton(
+            toggle_row, text="Confirm clicks", variable=self.confirm_var,
+            command=self._on_confirm_toggle, bg=BG, fg=FG,
+            activebackground=BG, selectcolor="#2b2d31", font=(FONT, 9),
+        ).pack(side="right")
+
+        body = tk.Frame(self.root, bg=PANEL)
+        body.pack(fill="both", expand=True, padx=14)
+
+        # Phase 3 safety confirmation INSIDE this window (under the answer
+        # box): no popup across the screen, no mouse travel to click Yes.
+        confirm_row = tk.Frame(self.root, bg=BG)
+        confirm_row.pack(fill="x", padx=14, pady=(8, 0))
+        self.confirm_label = tk.Label(
+            confirm_row, text="🖱 Click confirmation: —", bg=BG, fg=MUTED,
+            font=(FONT, 9), anchor="w",
+        )
+        self.confirm_label.pack(side="left")
+        self.confirm_yes_btn = tk.Button(
+            confirm_row, text="✅ Yes, click it",
+            command=lambda: self._answer_click_confirm(True),
+            bg=ACCENT, fg="white", activebackground=ACCENT_DARK,
+            activeforeground="white", disabledforeground="#6b7280",
+            relief="flat", bd=0, padx=10, pady=4, cursor="hand2",
+            font=(FONT, 9, "bold"), state="disabled",
+        )
+        self.confirm_yes_btn.pack(side="right")
+        self.confirm_no_btn = tk.Button(
+            confirm_row, text="❌ No",
+            command=lambda: self._answer_click_confirm(False),
+            bg=PANEL, fg=FG, activebackground="#3a3d43", activeforeground=FG,
+            disabledforeground="#6b7280", relief="flat", bd=0,
+            padx=10, pady=4, cursor="hand2", font=(FONT, 9), state="disabled",
+        )
+        self.confirm_no_btn.pack(side="right", padx=(0, 6))
+
+        self.answer = tk.Text(
+            body, wrap="word", bg=PANEL, fg=FG, bd=0, padx=12, pady=10,
+            insertbackground=FG, font=(FONT, 10), spacing1=2, spacing3=4,
+            highlightthickness=0, height=6,
+        )
+        scrollbar = tk.Scrollbar(body, command=self.answer.yview)
+        self.answer.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.answer.pack(side="left", fill="both", expand=True)
+        self.answer.configure(state="disabled")
+
+        self.set_answer(
+            "Press Ctrl+Alt+C (anywhere) for a quick look, or just type a command below + Enter.\n\n"
+            "I take a screenshot, shrink it, ask the local vision model "
+            "(qwen3.5:4b via Ollama) what it sees, and show the answer here.\n\n"
+            "Type ANY command below and press Enter (or ▶ Do it) — I decide:\n"
+            "explain… / aim at X / click X / open Brave / launch Discord / "
+            "open folder; click Y; type hi\n\n"
+            "TASK mode: type steps separated by ';' and press Task, e.g.\n"
+            "open my-clicky folder; wait 2; click the blue Capture button\n"
+            "Steps: click / open / point <target> · launch <app name> · "
+            "wait <seconds> · type <text> · key <ctrl+c>"
+        )
+
+        ask_row = tk.Frame(self.root, bg=BG)
+        ask_row.pack(fill="x", padx=14, pady=(10, 0))
+
+        self.question = tk.Entry(
+            ask_row, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", bd=0,
+            font=(FONT, 10), highlightthickness=0,
+        )
+        self.question.pack(side="left", fill="x", expand=True, ipady=7, padx=(0, 8))
+        self.question.bind("<Return>", lambda event: self.route_command())
+
+        self.ask_btn = tk.Button(
+            ask_row, text="▶ Do it", command=self.route_command,
+            bg=PANEL, fg=FG, activebackground="#3a3d43", activeforeground=FG,
+            disabledforeground="#6b6f76", relief="flat", bd=0,
+            padx=12, pady=6, cursor="hand2", font=(FONT, 10),
+        )
+        self.ask_btn.pack(side="right")
+
+        footer = tk.Frame(self.root, bg=BG)
+        footer.pack(fill="x", padx=14, pady=(10, 12))
+
+        self.status = tk.Label(footer, text="Ready.", bg=BG, fg=MUTED,
+                               font=(FONT, 8), anchor="w")
+        self.status.pack(side="left")
+
+        tk.Button(
+            footer, text="Close", command=self.close,
+            bg=PANEL, fg=MUTED, activebackground="#3a3d43", activeforeground=FG,
+            relief="flat", bd=0, padx=12, pady=4, cursor="hand2", font=(FONT, 9),
+        ).pack(side="right")
+
+        self.stop_btn = tk.Button(
+            footer, text="⏹ Stop task", command=self.stop_task,
+            bg="#7a1f1f", fg="white", activebackground="#9a2a2a",
+            activeforeground="white", disabledforeground="#6b7280",
+            relief="flat", bd=0, padx=10, pady=4, cursor="hand2",
+            font=(FONT, 9, "bold"), state="disabled",
+        )
+        self.stop_btn.pack(side="right", padx=(0, 6))
+
+    # ---- helpers --------------------------------------------------------------
+    def set_answer(self, text):
+        self.answer.configure(state="normal")
+        self.answer.delete("1.0", "end")
+        self.answer.insert("1.0", text)
+        self.answer.configure(state="disabled")
+        self.answer.see("1.0")
+
+    def _set_buttons(self, enabled):
+        state = "normal" if enabled else "disabled"
+        self.ask_btn.configure(state=state)   # the single ▶ Do it button
+
+    def _show_window(self):
+        self.root.deiconify()
+        self.root.attributes("-topmost", True)
+        self.root.lift()
+
+    def _system_prompt(self):
+        return SYSTEM_PROMPTS["detailed"]   # picker removed: always detailed
+
+    # ---- capture flow -----------------------------------------------------------
+    def capture(self):
+        if self.busy:
+            return
+        self.busy = True
+        self._set_buttons(False)
+        self.set_answer("Taking a screenshot...")
+        self.status.configure(text="Capturing your screen...")
+        self.root.update_idletasks()
+        self.root.withdraw()                       # hide so we don't photograph ourselves
+        self.root.after(300, self._capture_now)
+
+    def _capture_now(self):
+        try:
+            image_b64, _orig_size = screenshot_as_base64()
+        except Exception as error:
+            self._show_window()
+            self.busy = False
+            self._set_buttons(True)
+            self.set_answer("I could not take a screenshot.\n\nDetails: {}".format(error))
+            self.status.configure(text="Screenshot failed.")
+            return
+
+        self._show_window()
+        question = self.question.get().strip() or DEFAULT_QUESTION
+        self.question.delete(0, "end")
+        self.history = [
+            {"role": "system", "content": self._system_prompt()},
+            {"role": "user", "content": question, "images": [image_b64]},
+        ]
+        self.has_screenshot = True
+        self._start_request("Thinking... (local model, first answer may load it)")
+
+    def route_command(self):
+        """ONE box, ONE Enter (or the Do-it button): decide from the words.
+
+        explain / what's this      -> capture & answer (or follow-up)
+        aim at / point / show me X -> point at X
+        click / tap / press X      -> marker + confirm + click X
+        open / go to <app>         -> launch/focus that app by name
+        open <folder/icon>         -> double-click it
+        launch <app>               -> launch/focus by name
+        things separated by ';'    -> multi-step Task runner
+        anything else              -> ask about the screen (follow-up)
+        """
+        if self.busy:
+            return
+        text = self.question.get().strip()
+        if not text:
+            return
+        kind, arg = _classify_command(text)
+
+        if kind == "task":
+            self.start_task()
+        elif kind == "launch":
+            self._do_launch(arg)
+        elif kind == "open_or_launch":
+            verb, target = arg
+            if _find_app(target):
+                self._do_launch(target)
+            else:
+                override = "open " + target if verb == "open" else target
+                self.point_at("click", target_override=override)
+        elif kind == "point":
+            self.point_at("point", target_override=arg)
+        elif kind == "click":
+            self.point_at("click", target_override=arg)
+        else:  # "ask"
+            self.ask_followup()
+
+    def _do_launch(self, target):
+        self.question.delete(0, "end")
+        if not target:
+            self.status.configure(text="Type an app name after 'launch', e.g. 'launch Brave'.")
+            return
+        try:
+            result = _launch_app(target)
+        except Exception as error:
+            self.set_answer(str(error))
+            self.status.configure(text="Launch failed: {}".format(target))
+            return
+        self.set_answer("🚀 {}".format(result))
+        self.status.configure(text="Launched: {}".format(target))
+
+    def ask_followup(self):
+        if self.busy:
+            return
+        question = self.question.get().strip()
+        if not question:
+            return
+        if not self.has_screenshot:
+            # No screenshot yet: Ask behaves like Capture (it will read the
+            # typed question, capture the screen, and ask about it).
+            self.capture()
+            return
+        self.question.delete(0, "end")
+        if self.history and self.history[0]["role"] == "system":
+            self.history[0]["content"] = self._system_prompt()
+        self.history.append({"role": "user", "content": question})
+        self._start_request("Thinking...")
+
+    # ---- Phase 4: multi-step tasks ---------------------------------------------
+    def _parse_task(self, text):
+        """Parse 'open X; wait 2; click Y then type hello' into [(action, arg)].
+
+        Verbs: click / open / point <target> · wait <seconds> · type <text> ·
+        key <ctrl+c>. A part with no verb is treated as a click target.
+        """
+        parts = []
+        for chunk in re.split(r";|\n", text):
+            for sub in re.split(r"\s+then\s+", chunk, flags=re.IGNORECASE):
+                sub = sub.strip().strip(".")
+                if sub:
+                    parts.append(sub)
+
+        steps = []
+        for part in parts:
+            m = re.match(r"(click|open|point|wait|type|key|launch|run|go to|aim(?: at)?|show me)\b[\s:]*(.*)", part,
+                         flags=re.IGNORECASE | re.DOTALL)
+            action = m.group(1).lower() if m else "click"
+            if action == "run" or action == "go to":
+                action = "launch"
+            elif action.startswith("aim") or action == "show me":
+                action = "point"
+            arg = (m.group(2) if m else part).strip()
+            if action in ("click", "open", "point", "launch") and not arg:
+                raise FriendlyError("Step '{}' needs a target, e.g. 'click the blue button'.".format(part))
+            if action == "wait":
+                num = re.search(r"[\d.]+", arg)
+                arg = max(0.0, min(15.0, float(num.group(0)))) if num else 1.0
+            elif action == "type":
+                arg = arg.strip("'\"")
+                if not arg:
+                    raise FriendlyError("A 'type' step needs text, e.g. \"type hello\".")
+            elif action == "key":
+                if not arg:
+                    raise FriendlyError("A 'key' step needs keys, e.g. 'key ctrl+c'.")
+            steps.append((action, arg))
+
+        if not steps:
+            raise FriendlyError("No steps found. Example: open my-clicky folder; wait 2; click its Capture button")
+        return steps
+
+    def start_task(self):
+        if self.busy:
+            return
+        text = self.question.get().strip()
+        if not text:
+            self.status.configure(
+                text="Type a task in the box first, e.g. 'open my-clicky folder; wait 2; click the Capture button'."
+            )
+            return
+        try:
+            steps = self._parse_task(text)
+        except FriendlyError as error:
+            self.set_answer(str(error))
+            self.status.configure(text="Task not started.")
+            return
+        self.question.delete(0, "end")
+        self.task_steps = list(steps)
+        self.task_total = len(steps)
+        self.task_running = True
+        self.busy = True
+        self._set_buttons(False)
+        self.stop_btn.configure(state="normal")
+        listing = "\n".join(
+            "{}. {} {}".format(i + 1, a, arg) for i, (a, arg) in enumerate(steps)
+        )
+        self.set_answer("▶ Task ({} step{}):\n{}\n\nWatch me work — Stop button (bottom) aborts anytime.".format(
+            len(steps), "s" if len(steps) > 1 else "", listing))
+        self.status.configure(text="Running task...")
+        self._run_next_task_step()
+
+    def _run_next_task_step(self):
+        if not self.task_running:
+            return
+        if not self.task_steps:
+            self.task_running = False
+            self.busy = False
+            self._set_buttons(True)
+            self.stop_btn.configure(state="disabled")
+            self.set_answer("✅ Task complete — all {} step(s) done.".format(self.task_total))
+            self.status.configure(text="Task complete.")
+            return
+
+        action, arg = self.task_steps.pop(0)
+        n = self.task_total - len(self.task_steps)
+        self.status.configure(text="Task step {}/{}: {} {}".format(n, self.task_total, action, arg))
+
+        if action == "wait":
+            self.set_answer("⏳ Step {}/{}: waiting {}s...".format(n, self.task_total, arg))
+            self.root.after(int(arg * 1000), self._run_next_task_step)
+            return
+
+        if action in ("type", "key"):
+            try:
+                import pyautogui
+
+                pyautogui.FAILSAFE = True
+                if action == "type":
+                    pyautogui.typewrite(arg, interval=0.03)
+                    self.set_answer("⌨ Step {}/{}: typed {!r}".format(n, self.task_total, arg))
+                else:
+                    keys = []
+                    for k in arg.lower().split("+"):
+                        k = k.strip().replace("return", "enter").replace("escape", "esc")
+                        if k:
+                            keys.append(k)
+                    if len(keys) > 1:
+                        pyautogui.hotkey(*keys)
+                    elif keys:
+                        pyautogui.press(keys[0])
+                    self.set_answer("⌨ Step {}/{}: pressed {}".format(n, self.task_total, arg))
+            except Exception as error:
+                self._abort_task("Task aborted at step {} ({} {}):\n\n{}".format(n, action, arg, error))
+                return
+            self.root.after(500, self._run_next_task_step)
+            return
+
+        if action == "launch":
+            # Phase 5: Windows opens the app by NAME — no eyes/locating needed.
+            try:
+                result = _launch_app(arg)
+            except FriendlyError as error:
+                self._abort_task("Task aborted at step {} (launch {}):\n\n{}".format(n, arg, error))
+                return
+            except Exception as error:
+                self._abort_task("Task aborted at step {} (launch {}):\n\n{}".format(n, arg, error))
+                return
+            self.set_answer("🚀 Step {}/{}: {}".format(n, self.task_total, result))
+            self.root.after(1200, self._run_next_task_step)   # give the app time to open
+            return
+
+        if action == "open" and _find_app(arg):
+            # 'open Brave' inside a task = launch/focus by name, not icon-hunting
+            try:
+                result = _launch_app(arg)
+            except Exception as error:
+                self._abort_task("Task aborted at step {} (open {}):\n\n{}".format(n, arg, error))
+                return
+            self.set_answer("🚀 Step {}/{}: {}".format(n, self.task_total, result))
+            self.root.after(1200, self._run_next_task_step)
+            return
+
+        # point / click / open: locate a fresh screenshot, then act
+        mode = "point" if action == "point" else "click"
+        target = "open " + arg if action == "open" else arg
+        self.busy = False   # point_at() refuses to run while busy
+        self.point_at(mode, target_override=target)
+
+    def _abort_task(self, message):
+        self.task_steps = []
+        self.task_running = False
+        self.pending_click = None
+        self.pending_target = None
+        self._hide_marker()
+        self._set_confirm_enabled(False)
+        self.busy = False
+        self._set_buttons(True)
+        self.stop_btn.configure(state="disabled")
+        if message:
+            self.set_answer(message)
+            self.status.configure(text="Task stopped.")
+
+    def stop_task(self):
+        self._abort_task("⏹ Task stopped by you. Remaining steps cancelled — nothing else will run.")
+
+    # ---- Phase 2: point at something on screen --------------------------------
+    def point_at(self, mode="point", target_override=None):
+        """Type a target in the box, press Point/Click: locate it on screen.
+
+        mode="point": draw a marker. mode="click": marker + ask me to confirm,
+        then actually click with the mouse (Phase 3). Task steps pass a
+        target_override instead of reading the box.
+        """
+        if self.busy:
+            return
+        target = (target_override or self.question.get()).strip()
+        self._locate_target = target
+        if not target:
+            self.status.configure(
+                text="Type what to point at in the box first, e.g. 'the blue Capture button'."
+            )
+            return
+        self.busy = True
+        self._set_buttons(False)
+        self.set_answer("Taking a screenshot...")
+        self.status.configure(text="Locating: {}".format(target))
+        self.root.update_idletasks()
+        self.root.withdraw()                       # hide so we don't photograph ourselves
+        self.root.after(300, self._point_now, mode)
+
+    def _point_now(self, mode="point"):
+        try:
+            # Full resolution for locating: precise coordinates need the detail
+            # that the 1280px shrink (used for describe mode) throws away.
+            image_b64, _orig_size = screenshot_as_base64(max_width=1920)
+            self.screen_size = _orig_size
+        except Exception as error:
+            self._show_window()
+            self.busy = False
+            self._set_buttons(True)
+            self.set_answer("I could not take a screenshot.\n\nDetails: {}".format(error))
+            self.status.configure(text="Screenshot failed.")
+            if self.task_running:
+                self.task_running = False
+                self.task_steps = []
+                self.stop_btn.configure(state="disabled")
+            return
+
+        self._show_window()
+        target = self._locate_target or self.question.get().strip()
+        self._locate_target = None
+        self.pending_target = target
+        self.question.delete(0, "end")            # consumed, like a sent question
+        self.history = [
+            {"role": "system", "content": self._system_prompt()},
+            {"role": "user", "content": target, "images": [image_b64]},
+        ]
+        self.has_screenshot = True
+        self.set_answer("🎯 Locating '{}'...".format(target))
+        try:
+            locate_b64 = make_grid_b64(image_b64)   # grid version for the locator
+        except Exception:
+            locate_b64 = image_b64                    # fallback: clean screenshot
+        threading.Thread(
+            target=self._point_worker, args=(image_b64, locate_b64, target, mode), daemon=True
+        ).start()
+
+    def _point_worker(self, clean_b64, grid_b64, target, mode="point"):
+        try:
+            point = ask_ollama_point_grid(grid_b64, target)
+            # Stage 2 (crop refinement): zoom into a 600x600 window around the
+            # coarse point and locate again inside the zoomed crop. Small
+            # targets (sidebar links, tiny buttons) get many more image
+            # pixels this way. Any failure here keeps the coarse point.
+            try:
+                img = Image.open(io.BytesIO(base64.b64decode(clean_b64)))
+                px = int(point[0] * img.width)
+                py = int(point[1] * img.height)
+                half = 300
+                left = max(0, min(img.width - 2 * half, px - half))
+                top = max(0, min(img.height - 2 * half, py - half))
+                crop = img.crop((left, top, left + 2 * half, top + 2 * half))
+                buf = io.BytesIO()
+                crop.save(buf, format="PNG")
+                crop_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                lx, ly, label2 = ask_ollama_point_grid(make_grid_b64(crop_b64), target)
+                gx = (left + lx * crop.width) / img.width
+                gy = (top + ly * crop.height) / img.height
+                point = (gx, gy, label2)
+            except Exception:
+                pass
+        except FriendlyError as error:
+            self.events.put(("error", str(error)))
+            return
+        except Exception as error:
+            self.events.put(("error", "Something unexpected went wrong:\n\n{}".format(error)))
+            return
+        kind = "point_click" if mode == "click" else "point"
+        self.events.put((kind, point))
+
+    def _on_confirm_toggle(self):
+        if self.confirm_var.get():
+            self.status.configure(text="✅ Confirmation ON — I'll ask before every click.")
+        else:
+            self.status.configure(
+                text="⚡ AUTO-CLICK ON — no confirmation! Mouse to top-left corner = emergency abort."
+            )
+
+    def _set_confirm_enabled(self, enabled):
+        state = "normal" if enabled else "disabled"
+        self.confirm_yes_btn.configure(state=state)
+        self.confirm_no_btn.configure(state=state)
+        if not enabled:
+            self.confirm_label.configure(text="🖱 Click confirmation: —")
+
+    def _answer_click_confirm(self, yes):
+        """Phase 3 safety gate, answered with the in-window Yes/No buttons."""
+        if self.pending_click is None:
+            return
+        label, x_frac, y_frac = self.pending_click
+        self.pending_click = None
+        # "open ..." targets (folders/apps) need a double-click, others single.
+        wants_open = "open" in "{} {}".format(label, self.pending_target or "").lower()
+        self.pending_target = None
+        self._hide_marker()
+        self._set_confirm_enabled(False)
+        if not yes:
+            if self.task_running:
+                self._abort_task("❌ You said No — task aborted, nothing (else) was clicked.")
+            else:
+                self.set_answer("Cancelled — I did not click anything.")
+                self.status.configure(text="Click cancelled by you.")
+            return
+        w, h = self.screen_size or (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        px, py = int(x_frac * w), int(y_frac * h)
+        try:
+            import pyautogui
+
+            pyautogui.FAILSAFE = True        # mouse to top-left corner = abort
+            if wants_open:
+                pyautogui.doubleClick(px, py)
+                verb = "Double-clicked"
+            else:
+                pyautogui.click(px, py)
+                verb = "Clicked"
+            self.set_answer("🖱 {} '{}' at ({}, {}).".format(verb, label, px, py))
+            self.status.configure(text="Clicked: {}".format(label))
+            if self.task_running:
+                self.root.after(700, self._run_next_task_step)
+        except Exception as error:
+            self.set_answer("I found it but could not click:\n\n{}".format(error))
+            self.status.configure(text="Click failed.")
+            if self.task_running:
+                msg = self.answer.get("1.0", "end")
+                self._abort_task(msg + "\n\nTask aborted.")
+
+    def _show_marker(self, x_frac, y_frac, label, duration_ms=5000):
+        """Draw a red target circle (+label) fullscreen for a few seconds."""
+        self._hide_marker()
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        transparent = "#ff00ff"                   # becomes see-through
+
+        marker = tk.Toplevel(self.root)
+        marker.overrideredirect(True)
+        marker.attributes("-topmost", True)
+        try:
+            marker.attributes("-transparentcolor", transparent)
+        except Exception:
+            pass
+        marker.geometry("{}x{}+0+0".format(sw, sh))
+        marker.configure(bg=transparent)
+
+        canvas = tk.Canvas(marker, width=sw, height=sh, bg=transparent,
+                           highlightthickness=0, bd=0)
+        canvas.pack()
+
+        cx, cy, r = x_frac * sw, y_frac * sh, 26
+        canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline="#ff2222", width=5)
+        canvas.create_line(cx - r - 10, cy, cx + r + 10, cy, fill="#ff2222", width=3)
+        canvas.create_line(cx, cy - r - 10, cx, cy + r + 10, fill="#ff2222", width=3)
+        canvas.create_oval(cx - 4, cy - 4, cx + 4, cy + 4, fill="#ff2222", outline="")
+
+        anchor = "w"
+        tx = cx + r + 12
+        if tx > sw - 190:
+            tx, anchor = cx - r - 12, "e"
+        text_id = canvas.create_text(
+            tx, cy - r - 4, text=label, anchor=anchor,
+            fill="white", font=(FONT, 12, "bold"),
+        )
+        bbox = canvas.bbox(text_id)
+        if bbox:
+            rect = canvas.create_rectangle(
+                bbox[0] - 6, bbox[1] - 4, bbox[2] + 6, bbox[3] + 4,
+                fill="#cc0000", outline="",
+            )
+            canvas.tag_raise(text_id)
+
+        try:
+            marker.attributes("-disabled", True)   # clicks pass through to apps below
+        except Exception:
+            pass
+
+        self.marker = marker
+        marker.after(duration_ms, self._hide_marker)
+
+    def _hide_marker(self):
+        if self.marker is not None:
+            try:
+                self.marker.destroy()
+            except Exception:
+                pass
+            self.marker = None
+
+    # ---- Ollama in the background ----------------------------------------------
+    def _start_request(self, message):
+        self.busy = True
+        self._set_buttons(False)
+        self.set_answer(message)
+        self.status.configure(text="Talking to Ollama on localhost...")
+        messages = list(self.history)
+        threading.Thread(target=self._worker, args=(messages,), daemon=True).start()
+
+    def _worker(self, messages):
+        try:
+            answer = ask_ollama(messages)
+        except FriendlyError as error:
+            self.events.put(("error", str(error)))
+            return
+        except Exception as error:
+            self.events.put(("error", "Something unexpected went wrong:\n\n{}".format(error)))
+            return
+        self.events.put(("answer", answer))
+
+    def _poll_events(self):
+        try:
+            while True:
+                kind, value = self.events.get_nowait()
+                if kind == "answer":
+                    self.history.append({"role": "assistant", "content": value})
+                    self.set_answer(value)
+                    self.status.configure(text="Answer ready - ask a follow-up if you like.")
+                elif kind == "error":
+                    if self.history and self.history[-1]["role"] == "user":
+                        self.history.pop()
+                    self.has_screenshot = any("images" in m for m in self.history)
+                    self.set_answer(value)
+                    self.status.configure(text="Could not get an answer.")
+                elif kind == "point_click":
+                    x_frac, y_frac, label = value
+                    self.pending_click = (label, x_frac, y_frac)
+                    if self.confirm_var.get():
+                        # Confirmation ON: marker + in-window Yes/No gate.
+                        self._show_marker(x_frac, y_frac, label, duration_ms=30000)
+                        self.confirm_label.configure(
+                            text="🖱 Click '{}' here? (x={:.0%}, y={:.0%})".format(label, x_frac, y_frac)
+                        )
+                        self._set_confirm_enabled(True)
+                        self.set_answer(
+                            "🎯 Found '{}' — check the red circle!\n"
+                            "Click YES below (or press Space — the Yes button has focus) "
+                            "to click it, or NO if the circle is wrong.".format(label)
+                        )
+                        self.status.configure(text="Waiting for your click confirmation...")
+                        try:
+                            self.confirm_yes_btn.focus_force()
+                        except Exception:
+                            pass
+                    else:
+                        # Confirmation OFF (user's toggle): marker flash, then click.
+                        self._show_marker(x_frac, y_frac, label, duration_ms=2500)
+                        self.set_answer(
+                            "⚡ Auto-click mode (confirmation OFF): clicking '{}'...\n"
+                            "(x={:.0%}, y={:.0%})".format(label, x_frac, y_frac)
+                        )
+                        self.status.configure(text="Auto-clicking (confirmation off)...")
+                        self.root.after(700, lambda: self._answer_click_confirm(True))
+                elif kind == "point":
+                    x_frac, y_frac, label = value
+                    self._show_marker(x_frac, y_frac, label)
+                    self.set_answer(
+                        "🎯 {} — red circle on your screen for 5 seconds.\n"
+                        "(x={:.0%}, y={:.0%}) Local models point approximately — "
+                        "verify visually!".format(label, x_frac, y_frac)
+                    )
+                    self.status.configure(text="Pointed at: {}".format(label))
+                    if self.task_running:
+                        # wait for the 5s marker to disappear before the next
+                        # step screenshots (it would photograph the marker!)
+                        self.root.after(5600, self._run_next_task_step)
+                elif kind == "hotkey":
+                    self.capture()
+                elif kind == "hotkey_error":
+                    self.status.configure(text=value)
+                    continue
+                if self.task_running and kind in ("point", "point_click"):
+                    continue   # task continues via confirm / scheduled next step
+                if kind == "error" and self.task_running:
+                    self.task_running = False
+                    self.task_steps = []
+                    self.stop_btn.configure(state="disabled")
+                self.busy = False
+                self._set_buttons(True)
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll_events)
+
+    def close(self):
+        self.root.destroy()
+
+
+def main():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    root = tk.Tk()
+    MyClickyHybrid(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
