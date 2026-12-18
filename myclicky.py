@@ -558,6 +558,107 @@ def _find_app(query):
     return None
 
 
+def _uia_locate(target, screen_w, screen_h):
+    """Resolve a target via Windows UI Automation. (x_frac, y_frac, label)|None
+
+    First resolver in the chain (before any vision model): walk visible
+    top-level windows (foreground first, skipping our own window), fuzzy-
+    match control names, return the exact rectangle center. Time/node
+    capped so a huge browser tree can't hang a click.
+    """
+    try:
+        from pywinauto import Desktop
+    except Exception:
+        return None
+
+    generic = {"the", "a", "an", "button", "box", "field", "icon", "menu",
+               "item", "link", "text", "in", "on", "at", "my-clicky", "hybrid", "window"}
+    qtokens = [t for t in re.split(r"[^a-z0-9]+", (target or "").lower())
+               if t and t not in generic]
+    if not qtokens:
+        return None
+    qcore = "".join(qtokens)
+    preferred = {"button", "hyperlink", "edit", "menuitem", "listitem", "tabitem",
+                 "checkbox", "radiobutton", "combobox", "treeitem", "splitbutton"}
+
+    def score(name, ctype):
+        n = _normalize_name(name)
+        if not n:
+            return 0
+        ntoks = set(re.split(r"[^a-z0-9]+", (name or "").lower())) - generic
+        n_core = "".join(t for t in re.split(r"[^a-z0-9]+", (name or "").lower())
+                         if t and t not in generic)
+        if n == qcore:
+            s = 100
+        elif len(n_core) >= 3 and (n_core in qcore or qcore in n_core):
+            s = 75   # e.g. control "Search Box" -> core "search" inside the target phrase
+        elif len(n) >= 3 and (n in qcore or qcore in n):
+            s = 75
+        else:
+            inter = len(set(qtokens) & ntoks)
+            union = len(set(qtokens) | ntoks) or 1
+            s = 40 * inter / union
+        if (ctype or "").lower() in preferred:
+            s += 15
+        return s
+
+    try:
+        fg = ctypes.windll.user32.GetForegroundWindow()
+        windows = Desktop(backend="uia").windows()
+    except Exception:
+        return None
+    windows.sort(key=lambda w: 0 if w.handle == fg else 1)
+
+    deadline = time.time() + 6
+    best = None   # (score, x_frac, y_frac, label)
+    for win in windows:
+        if time.time() > deadline:
+            break
+        try:
+            if "My-Clicky" in (win.window_text() or ""):
+                continue
+            if win.class_name() in ("Progman", "WorkerW", "Shell_TrayWnd"):
+                continue
+        except Exception:
+            continue
+
+        nodes = 0
+        stack = []
+        try:
+            stack.extend(reversed(win.children()))
+        except Exception:
+            continue
+        while stack:
+            if nodes > 2500 or (nodes % 200 == 0 and time.time() > deadline):
+                break
+            ctrl = stack.pop()
+            nodes += 1
+            try:
+                stack.extend(reversed(ctrl.children()))
+            except Exception:
+                pass
+            try:
+                rect = ctrl.rectangle()
+                width, height = rect.right - rect.left, rect.bottom - rect.top
+                if width <= 0 or height <= 0:
+                    continue
+                cx, cy = (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2
+                if not (0 <= cx < screen_w and 0 <= cy < screen_h):
+                    continue
+                name = ctrl.element_info.name or ""
+                s = score(name, ctrl.element_info.control_type)
+                if s >= 50 and (best is None or s > best[0]):
+                    best = (s, cx / screen_w, cy / screen_h, name or target)
+                    if s >= 95:
+                        return (best[1], best[2], best[3][:40])
+            except Exception:
+                continue
+
+    if best is None:
+        return None
+    return (best[1], best[2], best[3][:40])
+
+
 def _find_known_path(query):
     """Find a known folder/file path by name — no screenshot needed.
 
@@ -1340,30 +1441,38 @@ class MyClickyHybrid:
 
     def _point_worker(self, clean_b64, grid_b64, target, mode="point"):
         try:
-            # Proven aiming (the ZonUI GGUF experiment missed badly in our
-            # Ollama setup — see git history): qwen3.5:4b reads the grid.
-            point = ask_ollama_point_grid(grid_b64, target)
-            # Stage 2 (crop refinement): zoom into a 600x600 window around the
-            # coarse point and locate again inside the zoomed crop. Small
-            # targets (sidebar links, tiny buttons) get many more image
-            # pixels this way. Any failure here keeps the coarse point.
+            # Resolver chain (spec order): 1) UI Automation by control name —
+            # exact + instant. 2) Vision fallback: qwen3.5:4b reads a drawn
+            # grid, then a 600x600 crop refines (the ZonUI GGUF experiment
+            # missed badly here — see git history).
+            sw, sh = self.screen_size or (1920, 1080)
             try:
-                img = Image.open(io.BytesIO(base64.b64decode(clean_b64)))
-                px = int(point[0] * img.width)
-                py = int(point[1] * img.height)
-                half = 300
-                left = max(0, min(img.width - 2 * half, px - half))
-                top = max(0, min(img.height - 2 * half, py - half))
-                crop = img.crop((left, top, left + 2 * half, top + 2 * half))
-                buf = io.BytesIO()
-                crop.save(buf, format="PNG")
-                crop_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-                lx, ly, label2 = ask_ollama_point_grid(make_grid_b64(crop_b64), target)
-                gx = (left + lx * crop.width) / img.width
-                gy = (top + ly * crop.height) / img.height
-                point = (gx, gy, label2)
+                point = _uia_locate(target, sw, sh)
             except Exception:
-                pass
+                point = None
+
+            if not point:
+                point = ask_ollama_point_grid(grid_b64, target)
+                # Crop refinement: zoom into a 600x600 window around the
+                # coarse point and locate again inside the zoomed crop.
+                # Any failure here keeps the coarse point.
+                try:
+                    img = Image.open(io.BytesIO(base64.b64decode(clean_b64)))
+                    px = int(point[0] * img.width)
+                    py = int(point[1] * img.height)
+                    half = 300
+                    left = max(0, min(img.width - 2 * half, px - half))
+                    top = max(0, min(img.height - 2 * half, py - half))
+                    crop = img.crop((left, top, left + 2 * half, top + 2 * half))
+                    buf = io.BytesIO()
+                    crop.save(buf, format="PNG")
+                    crop_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                    lx, ly, label2 = ask_ollama_point_grid(make_grid_b64(crop_b64), target)
+                    gx = (left + lx * crop.width) / img.width
+                    gy = (top + ly * crop.height) / img.height
+                    point = (gx, gy, label2)
+                except Exception:
+                    pass
         except FriendlyError as error:
             self.events.put(("error", str(error)))
             return

@@ -19,7 +19,10 @@ launch VS Code; wait 3; click the Explorer icon
 - 👀 **See & answer** — press `Ctrl+Alt+C` anywhere (or any question in the
   box): screenshot → local vision model → answer in a small always-on-top
   window, with follow-up memory about the same screenshot.
-- 🎯 **Point** — asks the model *where* something is: a labelled coordinate
+- 🎯 **Point** — resolves the target the reliable way first: **Windows UI
+  Automation** matches control names to exact rectangles (instant, no
+  model call); only if that fails does the vision fallback run — a labelled
+  coordinate
   grid is drawn on the screenshot for it to read, then a zoomed crop refines
   the aim; draws a red target circle right on your screen. (A specialist
   grounding model was tried here and removed — the generalist + grid +
