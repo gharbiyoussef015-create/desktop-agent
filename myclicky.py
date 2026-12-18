@@ -27,6 +27,7 @@ import threading
 import time
 import tkinter as tk
 from ctypes import wintypes
+from urllib.parse import quote_plus
 from pathlib import Path
 
 import mss
@@ -349,12 +350,23 @@ _APP_PROTOCOLS = {        # spoken name -> URL protocol Windows knows
 }
 
 
-def _focus_existing_window(stems):
-    """Bring an already-open window of this app to the front. Title or None.
+def _app_stems_for_query(query):
+    qnorm = _normalize_name(query)
+    stems = {qnorm, _APP_ALIASES.get(qnorm, qnorm)}
+    stems |= {
+        "brave": {"brave"}, "chrome": {"chrome"}, "googlechrome": {"chrome"},
+        "vscode": {"code"}, "visualstudiocode": {"code"},
+        "discord": {"discord"}, "spotify": {"spotify"}, "firefox": {"firefox"},
+        "microsoftedge": {"msedge"}, "edge": {"msedge"}, "code": {"code"},
+    }.get(qnorm, set())
+    return stems
 
-    Enumerates visible top-level windows, matches by process exe stem, and
-    prefers real page windows over blank "New Tab" ones. Uses the classic
-    AttachThreadInput trick so SetForegroundWindow actually sticks.
+
+def _list_windows(stems, title_query=""):
+    """Visible top-level windows matching exe stems and/or title text.
+
+    Returns [(score, hwnd, title)] best-first. Title matches score highest;
+    real page windows beat blank "New Tab" ones.
     """
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
@@ -375,19 +387,26 @@ def _focus_existing_window(stems):
             kernel32.CloseHandle(handle)
         return ""
 
+    tq = _normalize_name(title_query)
     def _proc(hwnd, _lparam):
         if not user32.IsWindowVisible(hwnd):
             return True
-        if _stem(hwnd) in stems:
-            length = user32.GetWindowTextLengthW(hwnd)
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            title = buf.value
+        matched = _stem(hwnd) in stems
+        length = user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value
+        title_match = bool(tq) and tq in _normalize_name(title)
+        if matched or title_match:
             score = 0
-            if title and _normalize_name(title) not in ("newtab", "untitled", ""):
+            if title_match:
+                score += 20
+            if matched:
                 score += 10
-            if len(title) > 12:
+            if title and _normalize_name(title) not in ("newtab", "untitled", ""):
                 score += 5
+            if len(title) > 12:
+                score += 3
             candidates.append((score, hwnd, title))
         return True
 
@@ -397,8 +416,13 @@ def _focus_existing_window(stems):
         return None
 
     candidates.sort(key=lambda c: -c[0])   # stable: keeps z-order among equals
-    _score, hwnd, title = candidates[0]
+    return candidates
 
+
+def _bring_to_front(hwnd):
+    """Show/restore + foreground a window (AttachThreadInput trick)."""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
     try:
         user32.ShowWindow(hwnd, 9)                       # SW_RESTORE
         current = kernel32.GetCurrentThreadId()
@@ -412,7 +436,45 @@ def _focus_existing_window(stems):
                 user32.AttachThreadInput(current, target_tid, False)
     except Exception:
         pass
+
+
+def _focus_existing_window(stems):
+    """Bring the best already-open window for these exe stems to the front."""
+    candidates = _list_windows(stems)
+    if not candidates:
+        return None
+    _score, hwnd, title = candidates[0]
+    _bring_to_front(hwnd)
     return title or "existing window"
+
+
+def _focus_app_or_window(query):
+    """Focus an app/window by name or title fragment; launch if not open."""
+    candidates = _list_windows(_app_stems_for_query(query), title_query=query)
+    if candidates:
+        _score, hwnd, title = candidates[0]
+        _bring_to_front(hwnd)
+        return "focused existing window '{}'".format(title or query)
+    return _launch_app(query)      # not open: _launch_app will open it
+
+
+def _close_app_or_window(query):
+    """Gracefully close open window(s) for an app or title fragment (WM_CLOSE)."""
+    candidates = _list_windows(_app_stems_for_query(query), title_query=query)
+    if not candidates:
+        raise FriendlyError(
+            "No open window found for '{}'.\n\n"
+            "It doesn't look like it's running right now.".format(query)
+        )
+    user32 = ctypes.windll.user32
+    titles = []
+    for _score, hwnd, title in candidates:
+        user32.PostMessageW(hwnd, 0x0010, 0, 0)          # WM_CLOSE (graceful)
+        titles.append(title or query)
+    time.sleep(0.3)
+    shown = ", ".join("'{}'".format(t) for t in titles[:3])
+    suffix = " (+{} more)".format(len(titles) - 3) if len(titles) > 3 else ""
+    return "closed {} window(s): {}{}".format(len(titles), shown, suffix)
 
 
 def _find_app(query):
@@ -496,6 +558,57 @@ def _find_app(query):
     return None
 
 
+def _find_known_path(query):
+    """Find a known folder/file path by name — no screenshot needed.
+
+    Direct paths ("C:\\...\\x", "~/...") are honoured first. Otherwise the
+    usual user folders (Desktop/Documents/Downloads/home, 2 levels deep) are
+    scanned and matched by name: "my-clicky folder" -> Desktop\\my-clicky.
+    Returns the path string or None.
+    """
+    q = (query or "").strip().strip("'\"")
+    if not q:
+        return None
+
+    expanded = os.path.expandvars(os.path.expanduser(q))
+    if ("\\" in q or "/" in q or q.startswith("~")) and Path(expanded).exists():
+        return str(Path(expanded))
+
+    home = Path.home()
+    special = {
+        "desktop": home / "Desktop", "documents": home / "Documents",
+        "downloads": home / "Downloads", "pictures": home / "Pictures",
+        "videos": home / "Videos", "music": home / "Music", "home": home,
+    }
+    qnorm = _normalize_name(q)
+    for suffix in ("folder", "file", "project", "directory"):
+        if qnorm.endswith(suffix) and len(qnorm) > len(suffix):
+            qnorm = qnorm[: -len(suffix)]
+            break
+    if qnorm in special and special[qnorm].exists():
+        return str(special[qnorm])
+
+    roots = [home / "Desktop", home / "Documents", home / "Downloads", home]
+    skip = {"node_modules", ".venv", "__pycache__", "AppData"}
+    best = None
+    for base in roots:
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            depth = len(Path(dirpath).relative_to(base).parts)
+            dirnames[:] = [d for d in dirnames
+                           if not d.startswith(".") and d not in skip and depth < 2]
+            for name in list(dirnames) + list(filenames):
+                n = _normalize_name(Path(name).stem)
+                if n == qnorm:
+                    return str(Path(dirpath) / name)
+                if n.startswith(qnorm) and best is None:
+                    best = str(Path(dirpath) / name)
+                elif qnorm in n and best is None:
+                    best = str(Path(dirpath) / name)
+    return best
+
+
 def _classify_command(text):
     """Decide what a typed command means. Returns (kind, arg).
 
@@ -520,6 +633,20 @@ def _classify_command(text):
         return ("ask", t)
     if re.match(r"show me (what|this|the screen|my screen|what's on)\b", low):
         return ("ask", t)
+
+    m = re.match(r"(?:search(?: the web| online| google)?(?: for)?|google(?: for)?|look up)\b[\s:]*(.+)",
+                 t, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        return ("search", m.group(1).strip())
+
+    m = re.match(r"(close|quit|exit)\b[\s:]*(.+)", t, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        return ("close", m.group(2).strip())
+
+    m = re.match(r"(?:focus|switch to)\b[\s:]*(.+)", t, flags=re.IGNORECASE | re.DOTALL) or \
+        re.match(r"bring\b[\s:]*(.+?)\s+to (?:front|foreground)\s*$", t, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        return ("focus", m.group(1).strip())
 
     m = re.match(r"(launch|run|open|go to)\b[\s:]*(.+)", t, flags=re.IGNORECASE | re.DOTALL)
     if m:
@@ -555,16 +682,8 @@ def _launch_app(query):
     the front instead of opening a new one (a new Brave window would cover
     the page you actually wanted — exactly the bug this fixes).
     """
-    qnorm = _normalize_name(query)
-    stems = {qnorm, _APP_ALIASES.get(qnorm, qnorm)}
-    stems |= {
-        "brave": {"brave"}, "chrome": {"chrome"}, "googlechrome": {"chrome"},
-        "vscode": {"code"}, "visualstudiocode": {"code"},
-        "discord": {"discord"}, "spotify": {"spotify"}, "firefox": {"firefox"},
-        "microsoftedge": {"msedge"}, "edge": {"msedge"}, "code": {"code"},
-    }.get(qnorm, set())
     try:
-        focused = _focus_existing_window(stems)
+        focused = _focus_existing_window(_app_stems_for_query(query))
     except Exception:
         focused = None
     if focused:
@@ -701,8 +820,8 @@ class MyClickyHybrid:
             "open folder; click Y; type hi\n\n"
             "TASK mode: type steps separated by ';' and press Task, e.g.\n"
             "open my-clicky folder; wait 2; click the blue Capture button\n"
-            "Steps: click / open / point <target> · launch <app name> · "
-            "wait <seconds> · type <text> · key <ctrl+c>"
+            "Steps: click / open / point <target> · launch/close/focus <app> · "
+            "search <words> · wait <seconds> · type <text> · key <ctrl+c>"
         )
 
         ask_row = tk.Frame(self.root, bg=BG)
@@ -805,8 +924,10 @@ class MyClickyHybrid:
         aim at / point / show me X -> point at X
         click / tap / press X      -> marker + confirm + click X
         open / go to <app>         -> launch/focus that app by name
-        open <folder/icon>         -> double-click it
+        open <folder/icon>         -> known path directly, else double-click it
         launch <app>               -> launch/focus by name
+        close / focus <app>        -> close its window(s) / bring it to front
+        search (web) for <words>   -> browser new tab, type Google search, Enter
         things separated by ';'    -> multi-step Task runner
         anything else              -> ask about the screen (follow-up)
         """
@@ -823,11 +944,25 @@ class MyClickyHybrid:
             self._do_launch(arg)
         elif kind == "open_or_launch":
             verb, target = arg
+            known = _find_known_path(target)
             if _find_app(target):
                 self._do_launch(target)
+            elif known:
+                self.question.delete(0, "end")
+                try:
+                    os.startfile(known)
+                    self.set_answer("📂 Opened {}".format(known))
+                    self.status.configure(text="Opened: {}".format(known))
+                except Exception as error:
+                    self.set_answer("I found '{}' but couldn't open it:\n\n{}".format(known, error))
+                    self.status.configure(text="Open failed.")
             else:
                 override = "open " + target if verb == "open" else target
                 self.point_at("click", target_override=override)
+        elif kind == "search":
+            self._do_search(arg)
+        elif kind in ("close", "focus"):
+            self._do_close_or_focus(kind, arg)
         elif kind == "point":
             self.point_at("point", target_override=arg)
         elif kind == "click":
@@ -848,6 +983,83 @@ class MyClickyHybrid:
             return
         self.set_answer("🚀 {}".format(result))
         self.status.configure(text="Launched: {}".format(target))
+
+    def _do_close_or_focus(self, kind, target):
+        self.question.delete(0, "end")
+        if not target:
+            self.status.configure(text="Type an app/window name after '{}'.".format(kind))
+            return
+        try:
+            if kind == "close":
+                result = _close_app_or_window(target)
+                icon = "✖"
+            else:
+                result = _focus_app_or_window(target)
+                icon = "🎯"
+        except Exception as error:
+            self.set_answer(str(error))
+            self.status.configure(text="{} failed: {}".format(kind, target))
+            return
+        self.set_answer("{} {}".format(icon, result))
+        self.status.configure(text="{}: {}".format(kind.capitalize(), target))
+
+    def _do_search(self, query, from_task=False):
+        """Open the browser (focus-first), new tab, type a Google search live."""
+        query = re.sub(r"^(the\s+)?(web|online|google)(\s+for)?\s+", "", (query or "").strip(),
+                       flags=re.IGNORECASE).strip(" .'\"")
+        query = re.sub(r"^for\s+", "", query, flags=re.IGNORECASE)
+        if not query:
+            self.status.configure(text="Type what to search for, e.g. 'search web for larp meaning'.")
+            return False
+
+        launched = None
+        for browser in ("Brave", "Chrome", "Microsoft Edge"):
+            try:
+                launched = _launch_app(browser)
+                break
+            except Exception:
+                continue
+        if not launched:
+            self.set_answer("I couldn't open any browser (Brave/Chrome/Edge not found).")
+            self.status.configure(text="Search failed: no browser found.")
+            return False
+
+        url = "https://www.google.com/search?q=" + quote_plus(query)
+        self.set_answer("🔎 Searching for '{}'...\n({})".format(query, launched))
+        self.status.configure(text="Searching: {}".format(query))
+        self.root.after(1500, self._type_search_url, url, from_task)
+        return True
+
+    def _type_search_url(self, url, from_task=False):
+        try:
+            import pyautogui
+
+            pyautogui.FAILSAFE = True
+            pyautogui.hotkey("ctrl", "t")          # new tab in the focused browser
+        except Exception as error:
+            self.set_answer("Browser is open but I couldn't open a new tab:\n\n{}".format(error))
+            self.status.configure(text="Search typing failed.")
+            if self.task_running:
+                self._abort_task("Task aborted: could not open a browser tab.")
+            return
+        self.root.after(700, self._finish_search, url, from_task)
+
+    def _finish_search(self, url, from_task=False):
+        try:
+            import pyautogui
+
+            pyautogui.FAILSAFE = True
+            pyautogui.typewrite(url, interval=0.01)
+            pyautogui.press("enter")
+        except Exception as error:
+            self.set_answer("I tried to type the search but failed:\n\n{}".format(error))
+            self.status.configure(text="Search typing failed.")
+            if self.task_running:
+                self._abort_task("Task aborted: search typing failed.")
+            return
+        self.status.configure(text="Search submitted.")
+        if from_task and self.task_running:
+            self.root.after(1800, self._run_next_task_step)
 
     def ask_followup(self):
         if self.busy:
@@ -882,15 +1094,17 @@ class MyClickyHybrid:
 
         steps = []
         for part in parts:
-            m = re.match(r"(click|open|point|wait|type|key|launch|run|go to|aim(?: at)?|show me)\b[\s:]*(.*)", part,
+            m = re.match(r"(click|open|point|wait|type|key|launch|run|go to|aim(?: at)?|show me|close|quit|focus|search)\b[\s:]*(.*)", part,
                          flags=re.IGNORECASE | re.DOTALL)
             action = m.group(1).lower() if m else "click"
             if action == "run" or action == "go to":
                 action = "launch"
+            elif action == "quit":
+                action = "close"
             elif action.startswith("aim") or action == "show me":
                 action = "point"
             arg = (m.group(2) if m else part).strip()
-            if action in ("click", "open", "point", "launch") and not arg:
+            if action in ("click", "open", "point", "launch", "close", "focus", "search") and not arg:
                 raise FriendlyError("Step '{}' needs a target, e.g. 'click the blue button'.".format(part))
             if action == "wait":
                 num = re.search(r"[\d.]+", arg)
@@ -984,6 +1198,24 @@ class MyClickyHybrid:
             self.root.after(500, self._run_next_task_step)
             return
 
+        if action in ("close", "focus"):
+            try:
+                if action == "close":
+                    result = _close_app_or_window(arg)
+                else:
+                    result = _focus_app_or_window(arg)
+            except Exception as error:
+                self._abort_task("Task aborted at step {} ({} {}):\n\n{}".format(n, action, arg, error))
+                return
+            self.set_answer("Step {}/{}: {} {}".format(n, self.task_total, action, result))
+            self.root.after(800, self._run_next_task_step)
+            return
+
+        if action == "search":
+            if not self._do_search(arg, from_task=True):
+                self._abort_task("Task aborted at step {}: could not open a browser for search.".format(n))
+            return
+
         if action == "launch":
             # Phase 5: Windows opens the app by NAME — no eyes/locating needed.
             try:
@@ -1008,6 +1240,18 @@ class MyClickyHybrid:
             self.set_answer("🚀 Step {}/{}: {}".format(n, self.task_total, result))
             self.root.after(1200, self._run_next_task_step)
             return
+
+        if action == "open":
+            known = _find_known_path(arg)
+            if known:   # known folder/file: open directly, no screenshot needed
+                try:
+                    os.startfile(known)
+                except Exception as error:
+                    self._abort_task("Task aborted at step {} (open {}):\n\n{}".format(n, arg, error))
+                    return
+                self.set_answer("📂 Step {}/{}: opened {}".format(n, self.task_total, known))
+                self.root.after(1200, self._run_next_task_step)
+                return
 
         # point / click / open: locate a fresh screenshot, then act
         mode = "point" if action == "point" else "click"

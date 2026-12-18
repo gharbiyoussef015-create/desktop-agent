@@ -28,10 +28,15 @@ launch VS Code; wait 3; click the Explorer icon
   to the top-left corner to abort). `open …` targets double-click.
 - ▶️ **Multi-step Tasks** — `;`-separated orders run in sequence, each step
   re-screenshotting and re-aiming: `click`, `open`, `point`, `wait`,
-  `type`, `key`, `launch`.
+  `type`, `key`, `launch`, `close`, `focus`, `search`.
 - 🚀 **Launch apps by name** — `launch Brave` / `open VS Code` opens (or
   focuses, if already open) the app through Windows itself: Start Menu
   shortcuts → PATH → App Paths registry → URL protocols. No icon-hunting.
+- 🗂️ **Known paths, close/focus, web search** — folders/files are indexed by
+  name (Desktop/Documents/Downloads) so `open my-clicky folder` opens the
+  path directly with no screenshot; `close <app>` gracefully closes its
+  window(s), `focus <app>` brings the existing one forward, and
+  `search <words>` opens a browser tab and types a Google search live.
 - ⏹ **Stop task** aborts a running sequence instantly.
 
 ## Requirements
@@ -87,8 +92,9 @@ You type / hotkey
   window for pointing, Windows shell launching for apps.
 - **Router:** deterministic keyword parsing (no extra model call) —
   `explain/what's this` → ask · `aim/point/show me/where is` → point ·
-  `click/tap/press` → click · `open/go to <app>` → launch by name ·
-  `open <folder/icon>` → double-click · `;`-chains → Task runner.
+  `click/tap/press` → click · `open/go to <app>` → launch/focus by name ·
+  `open <known folder>` → direct path · `open <folder/icon>` → double-click ·
+  `close`/`focus`/`search` → window & browser verbs · `;`-chains → Task runner.
 
 ## Safety & privacy
 
