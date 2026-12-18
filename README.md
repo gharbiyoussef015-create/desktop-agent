@@ -19,14 +19,14 @@ launch VS Code; wait 3; click the Explorer icon
 - 👀 **See & answer** — press `Ctrl+Alt+C` anywhere (or any question in the
   box): screenshot → local vision model → answer in a small always-on-top
   window, with follow-up memory about the same screenshot.
-- 🎯 **Point** — resolves the target the reliable way first: **Windows UI
-  Automation** matches control names to exact rectangles (instant, no
-  model call); only if that fails does the vision fallback run — a labelled
-  coordinate
-  grid is drawn on the screenshot for it to read, then a zoomed crop refines
-  the aim; draws a red target circle right on your screen. (A specialist
-  grounding model was tried here and removed — the generalist + grid +
-  crop-refine proved more accurate in this Ollama setup.)
+- 🎯 **Point** — resolves the target the reliable way first, in this order:
+  **Windows UI Automation** matches control names to exact rectangles
+  (instant, no model call) → **Windows OCR** reads on-screen text and
+  matches it word-for-word (~0.4s) → vision fallback: a labelled coordinate
+  grid is drawn on the screenshot for the generalist model to read, then a
+  zoomed crop refines the aim. Draws a red target circle on screen.
+  (A specialist grounding model was tried here and removed — the
+  generalist + grid + crop-refine proved more accurate in this setup.)
 - 🖱️ **Click** — same aiming, then a click. Default safety gate: a red
   circle plus in-window **✅ Yes / ❌ No** buttons (Yes has keyboard focus).
   Untick **Confirm clicks** for ⚡ auto-click mode (failsafe: slam the mouse
@@ -47,7 +47,8 @@ launch VS Code; wait 3; click the Explorer icon
 ## Requirements
 
 - Windows 10/11
-- Python 3.10+
+- Python **3.12** (the Windows OCR bindings (winsdk) have no 3.14 wheel yet;
+  on Windows the `py` launcher is the easiest way: `py -3.12 -m venv .venv`)
 - [Ollama](https://ollama.com) running locally, with a vision model:
 
 ```powershell
@@ -60,8 +61,8 @@ ollama pull qwen3.5:4b
 # 1. Clone/download this repo, then enter the folder
 cd my-clicky
 
-# 2. Virtual environment + dependencies
-python -m venv .venv
+# 2. Virtual environment (Python 3.12) + dependencies
+py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 

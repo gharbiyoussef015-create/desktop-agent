@@ -3,3 +3,4 @@ Pillow
 requests>=2.31
 pyautogui
 pywinauto
+winsdk

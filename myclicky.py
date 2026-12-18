@@ -659,6 +659,97 @@ def _uia_locate(target, screen_w, screen_h):
     return (best[1], best[2], best[3][:40])
 
 
+def _ocr_locate(target, clean_b64):
+    """Resolve by reading on-screen text (Windows built-in OCR, en+fr).
+
+    Second resolver in the chain (after UI Automation, before vision):
+    OCR the screenshot (~0.4s), then find the word sequence whose text
+    best matches the target. Returns (x_frac, y_frac, label) or None.
+    """
+    try:
+        import asyncio
+
+        from winsdk.windows.globalization import Language
+        from winsdk.windows.graphics.imaging import BitmapDecoder
+        from winsdk.windows.media.ocr import OcrEngine
+        from winsdk.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
+    except Exception:
+        return None
+
+    try:
+        png_bytes = base64.b64decode(clean_b64)
+        img_w, img_h = Image.open(io.BytesIO(png_bytes)).size
+    except Exception:
+        return None
+
+    async def _run():
+        stream = InMemoryRandomAccessStream()
+        writer = DataWriter(stream.get_output_stream_at(0))
+        writer.write_bytes(png_bytes)
+        await writer.store_async()
+        writer.detach_stream()
+        stream.seek(0)
+        decoder = await BitmapDecoder.create_async(stream)
+        bitmap = await decoder.get_software_bitmap_async()
+        out = []
+        for tag in ("en-US", "fr-FR"):
+            engine = OcrEngine.try_create_from_language(Language(tag))
+            if engine is None:
+                continue
+            result = await engine.recognize_async(bitmap)
+            for li, line in enumerate(result.lines):
+                for w in line.words:
+                    r = w.bounding_rect
+                    out.append((w.text, r.x, r.y, r.width, r.height, "{}:{}".format(tag, li)))
+        return out
+
+    try:
+        words = asyncio.run(_run())
+    except Exception:
+        return None
+    if not words:
+        return None
+
+    generic = {"the", "a", "an", "button", "box", "field", "icon", "menu",
+               "item", "link", "text", "in", "on", "at"}
+    qtokens = [t for t in re.findall(r"[^\W_]+", (target or "").lower()) if t not in generic]
+    qcore = "".join(_normalize_name(t) for t in qtokens)
+    if not qcore:
+        return None
+
+    lines = {}
+    order = []
+    for entry in words:
+        key = entry[5]
+        if key not in lines:
+            lines[key] = []
+            order.append(key)
+        lines[key].append(entry)
+
+    best = None   # (score, x_frac, y_frac, label)
+    for key in order:
+        ws = lines[key]
+        for i in range(len(ws)):
+            seqnorm = ""
+            for j in range(i, min(i + 4, len(ws))):
+                seqnorm += _normalize_name(ws[j][0])
+                if seqnorm == qcore:
+                    s = 100
+                elif len(seqnorm) >= 3 and (seqnorm in qcore or qcore in seqnorm):
+                    s = 85
+                else:
+                    continue
+                x0 = min(w[1] for w in ws[i:j + 1]); y0 = min(w[2] for w in ws[i:j + 1])
+                x1 = max(w[1] + w[3] for w in ws[i:j + 1]); y1 = max(w[2] + w[4] for w in ws[i:j + 1])
+                cand = (s, ((x0 + x1) / 2) / img_w, ((y0 + y1) / 2) / img_h,
+                        " ".join(w[0] for w in ws[i:j + 1])[:40])
+                if best is None or cand[0] > best[0]:
+                    best = cand
+    if best is None:
+        return None
+    return (best[1], best[2], best[3])
+
+
 def _find_known_path(query):
     """Find a known folder/file path by name — no screenshot needed.
 
@@ -1441,15 +1532,21 @@ class MyClickyHybrid:
 
     def _point_worker(self, clean_b64, grid_b64, target, mode="point"):
         try:
-            # Resolver chain (spec order): 1) UI Automation by control name —
-            # exact + instant. 2) Vision fallback: qwen3.5:4b reads a drawn
-            # grid, then a 600x600 crop refines (the ZonUI GGUF experiment
-            # missed badly here — see git history).
+            # Resolver chain (spec order): 1) UI Automation by control name
+            # — exact + instant. 2) Windows OCR word match (~0.4s).
+            # 3) Vision fallback: qwen3.5:4b reads a drawn grid, then a
+            # 600x600 crop refines (ZonUI GGUF missed badly — see git history).
             sw, sh = self.screen_size or (1920, 1080)
             try:
                 point = _uia_locate(target, sw, sh)
             except Exception:
                 point = None
+
+            if not point:
+                try:
+                    point = _ocr_locate(target, clean_b64)   # resolver 2: OCR text
+                except Exception:
+                    point = None
 
             if not point:
                 point = ask_ollama_point_grid(grid_b64, target)
