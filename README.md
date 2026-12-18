@@ -19,9 +19,10 @@ launch VS Code; wait 3; click the Explorer icon
 - 👀 **See & answer** — press `Ctrl+Alt+C` anywhere (or any question in the
   box): screenshot → local vision model → answer in a small always-on-top
   window, with follow-up memory about the same screenshot.
-- 🎯 **Point** — asks the model *where* something is (a labelled grid is
-  drawn on the screenshot for it to read, then a zoomed crop refines the
-  aim) and draws a red target circle right on your screen.
+- 🎯 **Point** — a dedicated GUI-grounding specialist (**ZonUI-3B**) locates
+  the target on a clean screenshot (labelling its coordinates in pixels),
+  then a zoomed crop refines the aim; draws a red target circle on screen.
+  Talking/describing stays on `qwen3.5:4b` — two local brains, one app.
 - 🖱️ **Click** — same aiming, then a click. Default safety gate: a red
   circle plus in-window **✅ Yes / ❌ No** buttons (Yes has keyboard focus).
   Untick **Confirm clicks** for ⚡ auto-click mode (failsafe: slam the mouse
@@ -47,6 +48,9 @@ launch VS Code; wait 3; click the Explorer icon
 
 ```powershell
 ollama pull qwen3.5:4b
+
+# Aiming specialist for Point/Click (GUI grounding, GGUF via Hugging Face):
+ollama pull hf.co/mradermacher/ZonUI-3B-GGUF:Q6_K
 ```
 
 ## Setup & run
@@ -85,9 +89,10 @@ You type / hotkey
 
 - **Eyes:** `mss` screenshots, Pillow downscaling for talk mode, full
   resolution for aiming.
-- **Brain:** Ollama (`qwen3.5:4b` default, `think: false`, `keep_alive` so
-  the model stays loaded). Any Ollama vision model can be swapped in by
-  editing `MODEL` at the top of `myclicky.py`.
+- **Brains:** Ollama, two local models — `qwen3.5:4b` for talk/describe
+  (`MODEL`) and **ZonUI-3B** (`MODEL_POINT`, a Qwen2.5-VL-3B fine-tuned only
+  for GUI grounding) for aiming; `think: false`, `keep_alive` so models stay
+  loaded. Swap either by editing the constants at the top of `myclicky.py`.
 - **Hands:** `pyautogui` mouse/keyboard, a fullscreen transparent marker
   window for pointing, Windows shell launching for apps.
 - **Router:** deterministic keyword parsing (no extra model call) —

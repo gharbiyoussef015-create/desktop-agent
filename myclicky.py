@@ -38,7 +38,8 @@ from PIL import Image, ImageDraw, ImageFont
 # ---------------------------------------------------------------------------
 # Settings (one place to tweak everything)
 # ---------------------------------------------------------------------------
-MODEL = "qwen3.5:4b"                 # local vision model (already downloaded)
+MODEL = "qwen3.5:4b"                 # talk/describe brain (already downloaded)
+MODEL_POINT = "hf.co/mradermacher/ZonUI-3B-GGUF:Q6_K"  # aiming eyes: GUI-grounding specialist (pixel coords)
 OLLAMA_URL = "http://localhost:11434/api/chat"
 MAX_WIDTH = 1280                     # shrink screenshots -> faster answers
 KEEP_ALIVE = "30m"                   # keep model loaded between questions
@@ -114,15 +115,15 @@ def screenshot_as_base64(max_width=MAX_WIDTH):
 # ---------------------------------------------------------------------------
 # Step 2: talk to the local model (Ollama, with keep_alive + think off)
 # ---------------------------------------------------------------------------
-def ask_ollama(messages):
+def ask_ollama(messages, model=None, temperature=0.2):
     """Send the conversation (screenshot inside) to Ollama. Returns answer text."""
     payload = {
-        "model": MODEL,
+        "model": model or MODEL,
         "messages": messages,
         "stream": False,
         "think": False,                  # direct answer, no long internal reasoning
         "keep_alive": KEEP_ALIVE,        # stay loaded in RAM for 30 min
-        "options": {"temperature": 0.2, "num_ctx": 8192},
+        "options": {"temperature": temperature, "num_ctx": 8192},
     }
 
     try:
@@ -153,7 +154,7 @@ def ask_ollama(messages):
             "The model '{}' is not installed in Ollama.\n\n"
             "Open a terminal and run this once:\n\n"
             "    ollama pull {}\n\n"
-            "Then try again.".format(MODEL, MODEL)
+            "Then try again.".format(model or MODEL, model or MODEL)
         )
     if response.status_code != 200:
         raise FriendlyError(
@@ -300,6 +301,47 @@ def ask_ollama_point_grid(grid_b64, target):
         },
     ]
     return _parse_point_answer(ask_ollama(messages), target)
+
+
+def _parse_xy_answer(answer, img_w, img_h, target):
+    """Parse ZonUI's native bare [x, y] reply.
+
+    Empirically (GGUF via Ollama) it returns ABSOLUTE PIXELS of the fed
+    image (e.g. [960, 986] on a 1920x1080 screenshot = dead center), despite
+    prompts mentioning 0-1 scaling. Values <=1.5 are treated as fractions.
+    Falls back to the JSON parser for {"x":...} style replies.
+    """
+    m = re.search(r"\[\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*\]", answer or "")
+    if m:
+        x, y = float(m.group(1)), float(m.group(2))
+
+        def frac(v, dim):
+            return v if v <= 1.5 else v / float(dim)
+
+        fx = max(0.0, min(1.0, frac(x, img_w)))
+        fy = max(0.0, min(1.0, frac(y, img_h)))
+        return fx, fy, target[:40]
+    return _parse_point_answer(answer, target)
+
+
+def ask_ollama_point_zonui(image_b64, target, img_w, img_h):
+    """Locate with ZonUI-3B on a CLEAN screenshot (its training format).
+
+    One user message: the ScreenSpot training instruction + target text,
+    image attached. No system role, no JSON demand, no grid overlay —
+    ZonUI was fine-tuned on clean GUIs and replies bare [x, y] pixels.
+    """
+    prompt = (
+        "Based on the screenshot of the page, I give a text description and you give its "
+        "corresponding location. The coordinate represents a clickable location [x, y] for an "
+        "element, which is a relative coordinate on the screenshot, scaled from 0 to 1."
+        + target
+    )
+    answer = ask_ollama(
+        [{"role": "user", "content": prompt, "images": [image_b64]}],
+        model=MODEL_POINT, temperature=0.0,
+    )
+    return _parse_xy_answer(answer, img_w, img_h, target)
 
 
 # ---------------------------------------------------------------------------
@@ -1330,23 +1372,22 @@ class MyClickyHybrid:
         ]
         self.has_screenshot = True
         self.set_answer("🎯 Locating '{}'...".format(target))
-        try:
-            locate_b64 = make_grid_b64(image_b64)   # grid version for the locator
-        except Exception:
-            locate_b64 = image_b64                    # fallback: clean screenshot
         threading.Thread(
-            target=self._point_worker, args=(image_b64, locate_b64, target, mode), daemon=True
+            target=self._point_worker, args=(image_b64, target, mode), daemon=True
         ).start()
 
-    def _point_worker(self, clean_b64, grid_b64, target, mode="point"):
+    def _point_worker(self, clean_b64, target, mode="point"):
         try:
-            point = ask_ollama_point_grid(grid_b64, target)
+            # ZonUI-3B specialist eyes on the CLEAN screenshot (its training
+            # format) — no grid overlay; it replies bare [x, y] pixels.
+            fed = Image.open(io.BytesIO(base64.b64decode(clean_b64)))
+            point = ask_ollama_point_zonui(clean_b64, target, fed.width, fed.height)
             # Stage 2 (crop refinement): zoom into a 600x600 window around the
             # coarse point and locate again inside the zoomed crop. Small
             # targets (sidebar links, tiny buttons) get many more image
             # pixels this way. Any failure here keeps the coarse point.
             try:
-                img = Image.open(io.BytesIO(base64.b64decode(clean_b64)))
+                img = fed
                 px = int(point[0] * img.width)
                 py = int(point[1] * img.height)
                 half = 300
@@ -1356,7 +1397,7 @@ class MyClickyHybrid:
                 buf = io.BytesIO()
                 crop.save(buf, format="PNG")
                 crop_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-                lx, ly, label2 = ask_ollama_point_grid(make_grid_b64(crop_b64), target)
+                lx, ly, label2 = ask_ollama_point_zonui(crop_b64, target, crop.width, crop.height)
                 gx = (left + lx * crop.width) / img.width
                 gy = (top + ly * crop.height) / img.height
                 point = (gx, gy, label2)
