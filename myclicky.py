@@ -2205,11 +2205,16 @@ class MyClickyHybrid:
                     self.toggle_voice()
                 elif kind == "voice_text":
                     if value:
+                        # Feed it straight to the router (user request): a
+                        # spoken order runs immediately, exactly like typing
+                        # it and pressing Enter. The click confirm gate still
+                        # protects actions.
                         self.question.delete(0, "end")
-                        self.question.insert(0, value)   # review first, then Enter
+                        self.question.insert(0, value)
                         self.status.configure(
-                            text="🎙 Heard: \u201c{}\u201d \u2014 review it and press Enter.".format(value)
+                            text="🎙 Heard: \u201c{}\u201d \u2014 running...".format(value)
                         )
+                        self.root.after(50, self.route_command)
                     else:
                         self.status.configure(text="🎙 Didn't catch that \u2014 try again." )
                 elif kind == "voice_error":
