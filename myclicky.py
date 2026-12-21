@@ -935,6 +935,24 @@ def _find_known_path(query):
     return best
 
 
+_STEP_VERBS = r"(?:click|open|type|key|wait|launch|run|go to|aim|point|search|focus|close|press|tap|hit|then)\b"
+
+
+def _normalize_step_separators(text):
+    """'click X and type Y' -> 'click X; type Y' (only before an ACTION VERB).
+
+    Plain 'and' is kept when it is part of a name ("the Search and Replace
+    button"), so only 'and' followed by a verb becomes a step separator.
+    """
+    t = re.sub(r"\s+and\s+(?=" + _STEP_VERBS + r")", "; ", text or "", flags=re.IGNORECASE)
+    return t
+
+
+def _strip_leading_on(arg):
+    """'on the input bar' -> 'the input bar' (a click 'on X' means target X)."""
+    return re.sub(r"^on\s+", "", arg or "", flags=re.IGNORECASE).strip()
+
+
 def _classify_command(text):
     """Decide what a typed command means. Returns (kind, arg).
 
@@ -943,11 +961,11 @@ def _classify_command(text):
     (open/go to: route decides by whether the target is a known app),
     "point", "click", "ask" (describe/follow-up about the screen).
     """
-    t = (text or "").strip()
+    t = _normalize_step_separators((text or "").strip())
     if not t:
         return ("ask", t)
 
-    # Multi-step: separated by ';', newline or 'then' -> task runner
+    # Multi-step: separated by ';', newline, 'then' or 'and <verb>' -> task runner
     parts = [p for p in re.split(r";|\n|\s+then\s+", t, flags=re.IGNORECASE) if p.strip()]
     if len(parts) > 1:
         return ("task", t)
@@ -989,7 +1007,7 @@ def _classify_command(text):
 
     m = re.match(r"(?:click|tap|press|hit)\b[\s:]*(.+)", t, flags=re.IGNORECASE | re.DOTALL)
     if m:
-        return ("click", m.group(1).strip())
+        return ("click", _strip_leading_on(m.group(1)))
 
     m = re.match(r"where(?: is|'\s*s| is)\b[\s:]*(.+)", t, flags=re.IGNORECASE | re.DOTALL)
     if m:
@@ -1489,7 +1507,7 @@ class MyClickyHybrid:
         key <ctrl+c>. A part with no verb is treated as a click target.
         """
         parts = []
-        for chunk in re.split(r";|\n", text):
+        for chunk in re.split(r";|\n", _normalize_step_separators(text)):
             for sub in re.split(r"\s+then\s+", chunk, flags=re.IGNORECASE):
                 sub = sub.strip().strip(".")
                 if sub:
@@ -1497,7 +1515,7 @@ class MyClickyHybrid:
 
         steps = []
         for part in parts:
-            m = re.match(r"(click|open|point|wait|type|key|launch|run|go to|aim(?: at)?|show me|close|quit|focus|search)\b[\s:]*(.*)", part,
+            m = re.match(r"(click|open|point|wait|type|key|launch|run|go to|aim(?: at)?|show me|close|quit|focus|search|press|tap|hit)\b[\s:]*(.*)", part,
                          flags=re.IGNORECASE | re.DOTALL)
             action = m.group(1).lower() if m else "click"
             if action == "run" or action == "go to":
@@ -1506,7 +1524,18 @@ class MyClickyHybrid:
                 action = "close"
             elif action.startswith("aim") or action == "show me":
                 action = "point"
+            elif action in ("press", "tap", "hit"):
+                # 'press enter' = keyboard; 'press the button' = click
+                if re.match(r"^(enter|return|escape|esc|tab|space|backspace|delete|"
+                            r"up|down|left|right|home|end|pageup|pagedown|f\d{1,2}|"
+                            r"(ctrl|alt|shift|win)\+[a-z0-9]+|[a-z])$",
+                            (m.group(2) if m else "").strip(), flags=re.IGNORECASE):
+                    action = "key"
+                else:
+                    action = "click"
             arg = (m.group(2) if m else part).strip()
+            if action == "click":
+                arg = _strip_leading_on(arg)   # 'click on X' means target X
             if action in ("click", "open", "point", "launch", "close", "focus", "search") and not arg:
                 raise FriendlyError("Step '{}' needs a target, e.g. 'click the blue button'.".format(part))
             if action == "wait":
