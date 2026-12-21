@@ -7,6 +7,9 @@ __pycache__/
 
 timing.log
 
+# Piper voices (download with: python -m piper.download_voices en_US-lessac-medium)
+voices/
+
 # Local test artifacts
 _test_*.py
 _*_check*.png

@@ -50,9 +50,9 @@ Built from three sources + our own experiments:
 - [x] "Stop task" → **⏹ Stop**, always enabled, cancels EVERYTHING: running task steps, an in-flight locate (its result is discarded), a pending click confirmation, an in-flight answer, and voice recording.
 - **Verify:** Stop during locate → busy cleared, late result discarded ("Stopped before acting"), confirm buttons stayed disabled, pending_click None.
 
-## Step 8 — Voice out (Piper TTS)
-- [ ] Piper voice loaded via API (not CLI per turn); synthesize answer → play → delete temp WAV. Mic disabled during playback.
-- **Verify:** spoken answer matches on-screen text; no feedback loop; failure falls back to silent text.
+## Step 8 — Voice out (Piper TTS) ✅ DONE
+- [x] Piper voice loaded via API (not CLI per turn); synthesize answer → play (winsound) → delete temp WAV. Skips while recording; ⏹ Stop silences playback; "Speak answers" checkbox (default off).
+- **Verify:** standalone synthesis + playback ✅ (0.6 s load · 1.4 s synth · 3.7 s play, temp file deleted); in-app path uses the same functions behind the checkbox; failure falls back silently to text.
 
 ## Step 9 — Barge-in interruption (your vision seq.)
 - [ ] Always-listening VAD + cancel token checked between every task step; stale locate results discarded after cancel.

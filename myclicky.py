@@ -47,6 +47,7 @@ OLLAMA_URL = "http://localhost:11434/api/chat"
 MAX_WIDTH = 1280                     # shrink screenshots -> faster answers
 KEEP_ALIVE = "30m"                   # keep model loaded between questions
 NUM_CTX = 8192                      # context window (Step 4 A/B: 4096 vs 8192)
+VOICE_MODEL = "voices/en_US-lessac-medium.onnx"   # Piper TTS voice (Step 8)
 CONNECT_TIMEOUT = 5                  # waiting for Ollama to pick up
 READ_TIMEOUT = 300                   # waiting for the answer (first load is slow)
 
@@ -1049,6 +1050,8 @@ class MyClickyHybrid:
         self.rec_stream = None
         self.rec_frames = []
         self._whisper = None           # faster-whisper model, loaded once
+        self._piper = None             # Piper TTS voice, loaded once
+        self.speaking = False         # True while an answer is being spoken
         self.pending_target = None     # what the user typed (for "open" -> double-click)
         self._locate_target = None     # target text for the in-flight locate
         self.task_steps = []           # Phase 4: remaining (action, arg) steps
@@ -1101,6 +1104,11 @@ class MyClickyHybrid:
             activebackground=BG, selectcolor="#2b2d31", font=(FONT, 9),
         )
         self.confirm_chk.pack(side="right")
+        self.speak_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            toggle_row, text="Speak answers", variable=self.speak_var,
+            bg=BG, fg=FG, activebackground=BG, selectcolor="#2b2d31", font=(FONT, 9),
+        ).pack(side="right", padx=(0, 10))
 
         body = tk.Frame(self.root, bg=PANEL)
         body.pack(fill="both", expand=True, padx=14)
@@ -1367,6 +1375,42 @@ class MyClickyHybrid:
         seconds = len(audio) / 16000
         self.status.configure(text="🎙 Transcribing {:.1f}s locally...".format(seconds))
         threading.Thread(target=self._transcribe_worker, args=(audio,), daemon=True).start()
+
+    # ---- Phase 8: voice out (Piper TTS) ----------------------------------------
+    def speak(self, text):
+        """Speak an answer locally (worker thread). Skips while recording."""
+        if not text or self.recording or self.speaking:
+            return   # mic is on, or already talking: no feedback, no overlap
+        spoken = text[:280]
+        threading.Thread(target=self._speak_worker, args=(spoken,), daemon=True).start()
+
+    def _speak_worker(self, text):
+        import tempfile
+        import wave
+
+        import winsound
+
+        self.speaking = True
+        path = None
+        try:
+            if self._piper is None:
+                from piper import PiperVoice
+
+                self._piper = PiperVoice.load(VOICE_MODEL)
+            fd, path = tempfile.mkstemp(suffix=".wav", prefix="myclicky_")
+            os.close(fd)
+            with wave.open(path, "wb") as wav:
+                self._piper.synthesize_wav(text, wav)
+            winsound.PlaySound(path, winsound.SND_FILENAME)   # blocks until done
+        except Exception:
+            pass                       # voice is optional: fail silently to text
+        finally:
+            self.speaking = False
+            if path:
+                try:
+                    os.remove(path)    # never leave audio on disk
+                except Exception:
+                    pass
 
     def _transcribe_worker(self, audio):
         """Runs in a thread: loads Whisper once, transcribes, reports via queue."""
@@ -1677,6 +1721,13 @@ class MyClickyHybrid:
         """Universal Stop: cancels tasks, in-flight locates, pending clicks
         and voice recording alike."""
         self._stopped = True
+        if self.speaking:                  # silence an answer being spoken
+            try:
+                import winsound
+
+                winsound.PlaySound(None, 0)
+            except Exception:
+                pass
         if self.recording:                 # cancel the recording, discard audio
             self.recording = False
             try:
@@ -2014,6 +2065,8 @@ class MyClickyHybrid:
                     self.history.append({"role": "assistant", "content": value})
                     self.set_answer(value)
                     self.status.configure(text="Answer ready - ask a follow-up if you like.")
+                    if self.speak_var.get():
+                        self.speak(value)
                 elif kind == "error":
                     if self.history and self.history[-1]["role"] == "user":
                         self.history.pop()
