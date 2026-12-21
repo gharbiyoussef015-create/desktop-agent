@@ -41,9 +41,9 @@ Built from three sources + our own experiments:
 - [x] `tests/test_golden.py`: 22 checks (router 8, task parser 4, paths/apps 3, coordinate validation 6, normalize 1); dependency-free runner reports PASS/FAIL + median ms.
 - **Verify:** golden suite 22/22 green; live click on the Confirm-clicks checkbox reported "✅ verified (screen changed)"; change detector unit-tested (identical → no, red rectangle → yes, single pixel → no). Note: a "dead" title-bar click correctly reported a change (focus highlight) — the verifier was right, the test target was wrong.
 
-## Step 7 — Voice in (push-to-talk, faster-whisper)
-- [ ] Hold-to-talk hotkey → record WAV → transcribe (Whisper `base`, CPU int8, loaded once at startup) → show transcript for review → feed existing router. Mic off while speaking. Temp files deleted.
-- **Verify:** speak `aim at the green plus button` → transcript correct → point lands; empty/silent input prompts re-try; typed input still works.
+## Step 7 — Voice in (faster-whisper) ✅ DONE
+- [x] `Ctrl+Alt+V` toggle-to-talk (press to record, press again to stop; toggle chosen over hold because our hotkey gives key-press only) → in-memory recording (sounddevice, 16 kHz) → transcribe (Whisper `base`, CPU int8, loaded once per session, VAD filter + silence guard) → transcript put in the box for **review before Enter**. No temp files (audio never touches disk).
+- **Verify:** synthetic speech WAV → transcript in 0.7 s ✅; live mic recording → transcribe round-trip through the app ✅ (silence correctly avoided a hallucinated transcript after the guard); content accuracy for real speech pending your voice test; typed input untouched ✅.
 
 ## Step 8 — Voice out (Piper TTS)
 - [ ] Piper voice loaded via API (not CLI per turn); synthesize answer → play → delete temp WAV. Mic disabled during playback.

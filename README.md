@@ -42,6 +42,9 @@ launch VS Code; wait 3; click the Explorer icon
   path directly with no screenshot; `close <app>` gracefully closes its
   window(s), `focus <app>` brings the existing one forward, and
   `search <words>` opens a browser tab and types a Google search live.
+- 🎙️ **Voice in** — press `Ctrl+Alt+V` to record, press again to stop: local
+  Whisper transcribes in a second or two and drops the text in the box for
+  review before Enter. (First use downloads the ~74 MB Whisper model.)
 - ⏹ **Stop task** aborts a running sequence instantly.
 
 ## Requirements

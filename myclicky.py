@@ -35,6 +35,7 @@ from pathlib import Path
 
 import mss
 import mss.tools
+import numpy as np
 import requests
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
@@ -85,6 +86,7 @@ MOD_CONTROL = 0x0002
 MOD_NOREPEAT = 0x4000
 WM_HOTKEY = 0x0312
 HOTKEY_ID = 1
+HOTKEY_ID_VOICE = 2          # Ctrl+Alt+V: voice (toggle record/stop+transcribe)
 
 
 class FriendlyError(Exception):
@@ -409,11 +411,20 @@ def start_hotkey_listener(events):
                     "Ctrl+Alt+C is already used by another app - use the Capture button.",
                 ))
                 return
+            # Ctrl+Alt+V: voice in (optional - the mic hotkey may fail on its own)
+            voice_ok = user32.RegisterHotKey(
+                None, HOTKEY_ID_VOICE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord("V")
+            )
+            if not voice_ok:
+                events.put(("hotkey_error", "Ctrl+Alt+V is taken - voice hotkey unavailable."))
             message = wintypes.MSG()
             while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
                 if message.message == WM_HOTKEY and message.wParam == HOTKEY_ID:
                     events.put(("hotkey", None))
+                elif message.message == WM_HOTKEY and message.wParam == HOTKEY_ID_VOICE:
+                    events.put(("voice", None))
             user32.UnregisterHotKey(None, HOTKEY_ID)
+            user32.UnregisterHotKey(None, HOTKEY_ID_VOICE)
         except Exception as error:
             events.put((
                 "hotkey_error",
@@ -1033,6 +1044,10 @@ class MyClickyHybrid:
         self.marker = None             # Phase 2 overlay window, when showing
         self.screen_size = None        # (w, h) of last screenshot, for click coords
         self.pending_click = None      # (label, x_frac, y_frac) awaiting Yes/No
+        self.recording = False        # Phase 7: mic recording in progress
+        self.rec_stream = None
+        self.rec_frames = []
+        self._whisper = None           # faster-whisper model, loaded once
         self.pending_target = None     # what the user typed (for "open" -> double-click)
         self._locate_target = None     # target text for the in-flight locate
         self.task_steps = []           # Phase 4: remaining (action, arg) steps
@@ -1072,7 +1087,7 @@ class MyClickyHybrid:
                  font=(FONT, 9, "italic")).pack(side="right")
 
         tk.Label(self.root,
-                 text="100% local  ·  hotkey Ctrl+Alt+C  ·  nothing leaves this PC",
+                 text="100% local  ·  Ctrl+Alt+C capture  ·  Ctrl+Alt+V voice  ·  nothing leaves this PC",
                  bg=BG, fg=MUTED, font=(FONT, 8)).pack(fill="x", padx=14, pady=(0, 4))
 
         # Confirm-clicks toggle (the detailed/short picker was removed:
@@ -1299,6 +1314,74 @@ class MyClickyHybrid:
             return
         self.set_answer("🚀 {}".format(result))
         self.status.configure(text="Launched: {}".format(target))
+
+    # ---- Phase 7: voice in (Ctrl+Alt+V, Whisper local) -------------------------
+    def toggle_voice(self):
+        """Ctrl+Alt+V: first press records, second press stops & transcribes."""
+        if self.recording:
+            self._stop_recording()
+        else:
+            self._start_recording()
+
+    def _start_recording(self):
+        try:
+            import sounddevice as sd
+        except Exception as error:
+            self.status.configure(text="Mic libraries missing: {}".format(error))
+            return
+        self.rec_frames = []
+        try:
+            def callback(indata, frames, time_info, status):
+                self.rec_frames.append(indata.copy())
+
+            self.rec_stream = sd.InputStream(
+                samplerate=16000, channels=1, dtype="float32", callback=callback
+            )
+            self.rec_stream.start()
+        except Exception as error:
+            self.rec_stream = None
+            self.status.configure(text="Could not open the microphone: {}".format(error))
+            return
+        self.recording = True
+        self.status.configure(
+            text="🎙 Recording... press Ctrl+Alt+V again to stop and transcribe."
+        )
+
+    def _stop_recording(self):
+        self.recording = False
+        try:
+            self.rec_stream.stop()
+            self.rec_stream.close()
+        except Exception:
+            pass
+        self.rec_stream = None
+        frames = self.rec_frames
+        self.rec_frames = []
+        if not frames:
+            self.status.configure(text="No audio captured.")
+            return
+        audio = np.concatenate([f.reshape(-1) for f in frames]).astype(np.float32)
+        seconds = len(audio) / 16000
+        self.status.configure(text="🎙 Transcribing {:.1f}s locally...".format(seconds))
+        threading.Thread(target=self._transcribe_worker, args=(audio,), daemon=True).start()
+
+    def _transcribe_worker(self, audio):
+        """Runs in a thread: loads Whisper once, transcribes, reports via queue."""
+        try:
+            if float(np.abs(audio).max()) < 0.01:
+                # near-silent: Whisper hallucinates phrases on silence
+                self.events.put(("voice_text", ""))
+                return
+            if self._whisper is None:
+                from faster_whisper import WhisperModel
+
+                self._whisper = WhisperModel("base", device="cpu", compute_type="int8")
+            segments, _info = self._whisper.transcribe(audio, language="en", vad_filter=True)
+            text = " ".join(s.text.strip() for s in segments).strip()
+        except Exception as error:
+            self.events.put(("voice_error", str(error)))
+            return
+        self.events.put(("voice_text", text))
 
     def _do_close_or_focus(self, kind, target):
         self.question.delete(0, "end")
@@ -1960,6 +2043,19 @@ class MyClickyHybrid:
                         # wait for the 5s marker to disappear before the next
                         # step screenshots (it would photograph the marker!)
                         self.root.after(5600, self._run_next_task_step)
+                elif kind == "voice":
+                    self.toggle_voice()
+                elif kind == "voice_text":
+                    if value:
+                        self.question.delete(0, "end")
+                        self.question.insert(0, value)   # review first, then Enter
+                        self.status.configure(
+                            text="🎙 Heard: \u201c{}\u201d \u2014 review it and press Enter.".format(value)
+                        )
+                    else:
+                        self.status.configure(text="🎙 Didn't catch that \u2014 try again." )
+                elif kind == "voice_error":
+                    self.status.configure(text="Voice failed: {}".format(value))
                 elif kind == "hotkey":
                     self.capture()
                 elif kind == "hotkey_error":

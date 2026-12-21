@@ -4,3 +4,7 @@ requests>=2.31
 pyautogui
 pywinauto
 winsdk
+faster-whisper
+sounddevice
+soundfile
+numpy
