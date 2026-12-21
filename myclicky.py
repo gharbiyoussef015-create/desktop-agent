@@ -1309,7 +1309,11 @@ class MyClickyHybrid:
         elif kind == "click":
             self.point_at("click", target_override=arg)
         else:  # "ask"
-            self.ask_followup()
+            # LIVE behavior (user request): every message re-captures the
+            # screen first, so he never describes a stale window. (Follow-up
+            # memory over an old screenshot is still available via the
+            # answer-ready state, but a fresh look is the default.)
+            self.capture()
 
     def _do_launch(self, target):
         self.question.delete(0, "end")

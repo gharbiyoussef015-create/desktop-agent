@@ -16,9 +16,10 @@ launch VS Code; wait 3; click the Explorer icon
 
 ## Features
 
-- 👀 **See & answer** — press `Ctrl+Alt+C` anywhere (or any question in the
-  box): screenshot → local vision model → answer in a small always-on-top
-  window, with follow-up memory about the same screenshot.
+- 👀 **See & answer** — press `Ctrl+Alt+C` anywhere, or send any message
+  (`hi`, `what's this`, `thanks`…): every order re-captures the screen first
+  (live, never a stale window) → local vision model → answer in a small
+  always-on-top window.
 - 🎯 **Point** — resolves the target the reliable way first, in this order:
   **Windows UI Automation** matches control names to exact rectangles
   (instant, no model call) → **Windows OCR** reads on-screen text and
