@@ -1697,9 +1697,16 @@ class MyClickyHybrid:
                     ctx.path = "ocr"
 
             if not point:
-                # Vision invoked: NOW draw the grid (in memory, no round-trip)
+                # Vision invoked: NOW draw the grid (in memory, no round-trip).
+                # Step 5 A/B: 1280-wide is 2.2x faster (15.9s vs 35.1s) with
+                # identical answers. OCR above keeps full resolution for
+                # small text; only what the vision model sees is shrunk.
                 def _do_vision_full():
-                    return ask_ollama_point_grid(_img_b64(annotate_grid(screen_img)), target)
+                    small = screen_img
+                    if small.width > 1280:
+                        ratio = 1280 / small.width
+                        small = small.resize((1280, int(small.height * ratio)), Image.LANCZOS)
+                    return ask_ollama_point_grid(_img_b64(annotate_grid(small)), target)
 
                 point = ctx.stage("vision_full", _do_vision_full) if ctx else _do_vision_full()
                 if ctx:

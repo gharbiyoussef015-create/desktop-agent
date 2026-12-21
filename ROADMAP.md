@@ -32,9 +32,9 @@ Built from three sources + our own experiments:
 - [x] Same labeled targets, warm runs: record prompt_eval_ms, total_ms, hit/miss. Check no truncation at 4096 (vision token count).
 - **Result:** identical (1/2 hits each, median 20.5 s, same coordinates) and `prompt_eval_count = 2060` tokens at BOTH settings (< 4096, no truncation), prompt_eval ≈ 28.8 s both. Vision cost is fixed by image size (tokens ≈ pixels/784), not context size. **Decision: keep 8192** (headroom for long task histories), `NUM_CTX` constant added for future experiments. The Capture-button "miss" in this test is a non-visible-window artifact, not a context effect.
 
-## Step 5 — Image-size / foreground-window crop A/B (wave 1 #4)
-- [ ] Candidates: current 1920 full-screen; 1280; foreground-window crop. Same labeled targets, hit rate + median latency each.
-- **Verify:** adopt only with evidence (his rule); else keep current pipeline.
+## Step 5 — Image-size / foreground-window crop A/B (wave 1 #4) ✅ DONE
+- [x] Candidates: 1920 full-screen; 1280; foreground-window crop. Same labeled targets, hit rate + median latency each.
+- **Result:** 1920 → median 35.1 s · **1280 → median 15.9 s (2.2× faster), identical model answers** · window crop → 35.0 s (foreground window was maximized, so the crop saved nothing; only useful for small windows). Adopted: the **vision path now sends 1280-wide images** (OCR/UIA keep full resolution for small text). Caveat: single-sample variance exists (a smoke run gave 28.9 s/miss then 27.4 s/hit) — the A/B medians are the evidence.
 
 ## Step 6 — Verifier + golden test set (Claude spec)
 - [ ] Post-action checks (window appeared/title changed/screen diff) with one retry on failure.
