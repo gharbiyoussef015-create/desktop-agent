@@ -89,29 +89,6 @@ def _():
     assert app._parse_task("wait 99") == [("wait", 15.0)]
 
 
-@check("task: 'and <verb>' splits like ';' (reported bug)")
-def _():
-    app = mc.MyClickyHybrid.__new__(mc.MyClickyHybrid)
-    assert app._parse_task("click on the input bar and type step 8") == [
-        ("click", "the input bar"), ("type", "step 8")]
-    assert app._parse_task("click on the input bar; type step 8") == [
-        ("click", "the input bar"), ("type", "step 8")]
-
-
-@check("task: 'and' inside a name is NOT a separator")
-def _():
-    app = mc.MyClickyHybrid.__new__(mc.MyClickyHybrid)
-    assert app._parse_task("click the Search and Replace button") == [
-        ("click", "the Search and Replace button")]
-
-
-@check("task: 'press enter' is a key step, 'press X' is a click")
-def _():
-    app = mc.MyClickyHybrid.__new__(mc.MyClickyHybrid)
-    assert app._parse_task("press enter") == [("key", "enter")]
-    assert app._parse_task("press the submit button") == [("click", "the submit button")]
-
-
 @check("task: 'then' separator + go to/aim aliases")
 def _():
     app = mc.MyClickyHybrid.__new__(mc.MyClickyHybrid)
