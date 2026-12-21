@@ -46,6 +46,12 @@ launch VS Code; wait 3; click the Explorer icon
 - 🎙️ **Voice in** — press `Ctrl+Alt+V` to record, press again to stop: local
   Whisper transcribes in a second or two and drops the text in the box for
   review before Enter. (First use downloads the ~74 MB Whisper model.)
+- 💬 **Guided social flows (supervised)** — `dm omar on Instagram: hi omar` (or
+  `send omar a message on Discord saying hi`): searches by name instead of
+  scrolling, points at the profile so you can verify it's the right person,
+  types your text, and the final **Send always asks you** even in auto mode.
+  ⚠️ Account automation can violate a platform's terms of service and may get
+  an account flagged — keep it supervised and low-volume.
 - ⏹ **Stop task** aborts a running sequence instantly.
 
 ## Requirements

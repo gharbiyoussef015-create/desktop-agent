@@ -961,6 +961,17 @@ def _classify_command(text):
     if re.match(r"show me (what|this|the screen|my screen|what's on)\b", low):
         return ("ask", t)
 
+    # Guided social flows (supervised): 'dm <name> on <app>: <text>' or
+    # 'send <name> a message on <app> saying <text>'
+    m = re.match(r"(?:dm|message)\s+(.+?)\s+on\s+([\w .-]+?)\s*[:\u2014]\s*(.+)",
+                 t, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        return ("flow", ("dm", m.group(1).strip(), m.group(2).strip(), m.group(3).strip()))
+    m = re.match(r"send\s+(.+?)\s+a\s+(?:dm|message)\s+on\s+([\w .-]+?)"
+                 r"(?:\s+(?:saying|that says)\s+(.+))?$", t, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        return ("flow", ("dm", m.group(1).strip(), m.group(2).strip(), (m.group(3) or "").strip()))
+
     m = re.match(r"(?:search(?: the web| online| google)?(?: for)?|google(?: for)?|look up)\b[\s:]*(.+)",
                  t, flags=re.IGNORECASE | re.DOTALL)
     if m:
@@ -1047,6 +1058,7 @@ class MyClickyHybrid:
         self.pending_click = None      # (label, x_frac, y_frac) awaiting Yes/No
         self._stopped = False         # universal Stop: discard in-flight results
         self._order_gen = 0           # bumps per new order; stale results discarded
+        self._force_confirm = False   # social flows: final Send is ALWAYS confirmed
         self.recording = False        # Phase 7: mic recording in progress
         self.rec_stream = None
         self.rec_frames = []
@@ -1309,6 +1321,14 @@ class MyClickyHybrid:
             else:
                 override = "open " + target if verb == "open" else target
                 self.point_at("click", target_override=override)
+        elif kind == "flow":
+            _flow, name, app_name, message_text = arg
+            if not message_text:
+                self.status.configure(
+                    text="Tell me what to say: 'dm omar on Instagram: hi omar'."
+                )
+            else:
+                self._start_dm_flow(name, app_name, message_text)
         elif kind == "search":
             self._do_search(arg)
         elif kind in ("close", "focus"):
@@ -1659,6 +1679,9 @@ class MyClickyHybrid:
             self.status.configure(text="Task not started.")
             return
         self.question.delete(0, "end")
+        self._begin_task(steps)
+
+    def _begin_task(self, steps):
         self.task_steps = list(steps)
         self.task_total = len(steps)
         self.task_running = True
@@ -1671,6 +1694,34 @@ class MyClickyHybrid:
             len(steps), "s" if len(steps) > 1 else "", listing))
         self.status.configure(text="Running task...")
         self._run_next_task_step()
+
+    # ---- Phase 10: guided social flows (supervised) -----------------------------
+    def _build_dm_steps(self, name, app, text):
+        """Plan a supervised 'send a message' flow: search first, verify, then send.
+
+        Search-by-name beats blind scrolling; the profile step is a POINT so
+        you verify it is the right person before any click; the final Send
+        step always asks you, even in auto-click mode.
+        """
+        return [
+            ("launch", app),
+            ("wait", 3.0),
+            ("click", "the search field or search icon"),
+            ("type", name),
+            ("wait", 2.0),
+            ("point", "{}'s profile or search result".format(name)),
+            ("click", "{}'s profile or search result".format(name)),
+            ("wait", 2.0),
+            ("click", "the message button or message input"),
+            ("type", text),
+            ("point", "the send button (check the text before sending)"),
+            ("send", "the send button"),
+        ]
+
+    def _start_dm_flow(self, name, app, text):
+        steps = self._build_dm_steps(name, app, text)
+        self.question.delete(0, "end")
+        self._begin_task(steps)
 
     def _run_next_task_step(self):
         if not self.task_running:
@@ -1771,6 +1822,14 @@ class MyClickyHybrid:
                 self.set_answer("📂 Step {}/{}: opened {}".format(n, self.task_total, known))
                 self.root.after(1200, self._run_next_task_step)
                 return
+
+        if action == "send":
+            # Social flow's final Send: ALWAYS goes through confirmation,
+            # even with Confirm-clicks off (irreversible action rule).
+            self._force_confirm = True
+            self.busy = False
+            self.point_at("click", target_override=arg)
+            return
 
         # point / click / open: locate a fresh screenshot, then act
         mode = "point" if action == "point" else "click"
@@ -1983,6 +2042,7 @@ class MyClickyHybrid:
             return
         label, x_frac, y_frac = self.pending_click
         self.pending_click = None
+        self._force_confirm = False   # one-shot: only guarded that click
         # "open ..." targets (folders/apps) need a double-click, others single.
         wants_open = "open" in "{} {}".format(label, self.pending_target or "").lower()
         self.pending_target = None
@@ -2156,7 +2216,7 @@ class MyClickyHybrid:
                     if gen != self._order_gen:
                         continue   # superseded by a newer order: discard
                     self.pending_click = (label, x_frac, y_frac)
-                    if self.confirm_var.get():
+                    if self.confirm_var.get() or self._force_confirm:
                         # Confirmation ON: marker + in-window Yes/No gate.
                         self._show_marker(x_frac, y_frac, label, duration_ms=30000)
                         self.confirm_label.configure(

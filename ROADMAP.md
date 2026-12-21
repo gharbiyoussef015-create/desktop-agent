@@ -58,9 +58,9 @@ Built from three sources + our own experiments:
 - [x] Mic listens ONLY while there is something to interrupt (task running, locating, pending click); energy VAD segments speech, Whisper transcribes, stop words (stop/cancel/abort/wait/hold on/enough) trigger the same cancel path as ⏹; stale locate results discarded; ignores his own voice while speaking and manual recordings; thread-safe shared Whisper.
 - **Verify:** spoken "stop now, cancel this" WAV transcribed and matched ✅; voice_stop during an in-flight locate → busy cleared, result discarded, no pending click ✅; live mic test is yours (say "stop" while a task runs).
 
-## Step 10 — Guided social flows (supervised, your Phase-10)
-- [ ] Named-recipient flows (e.g. Instagram DM): search-by-name instead of scrolling, screenshot-verify recipient header + exact text before Send, human confirms.
-- **Verify:** recipient verified on screen before send; abort paths tested; ToS/caution note in README.
+## Step 10 — Guided social flows (supervised, your Phase-10) ✅ DONE (framework)
+- [x] Named-recipient flows: `dm <name> on <app>: <text>` / `send <name> a message on <app> saying <text>` → plan = launch app → search by name (no scrolling) → POINT at the profile (you verify the right person) → click → message → type text → POINT at send → **guarded Send (always confirmed, even in auto mode)**.
+- **Verify:** 3 phrasings parse ✅; plan contains point-before-click on the profile and a final guarded send ✅; abort path (app not installed) aborts cleanly with a message and clears task state ✅; ToS caution in README ✅. Real-app test on Instagram/Discord is yours (supervised, low volume).
 
 ## Parked / rejected (with reasons — don't re-litigate)
 - ❌ qwen3.5:9b as default — measured slower (58.8 s), no accuracy win. Kept downloadable for A/B only.

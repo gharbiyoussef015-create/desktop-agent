@@ -59,6 +59,12 @@ def _():
     assert kind == "launch" and arg == "VS Code"
 
 
+@check("route: dm flow parses name/app/text")
+def _():
+    kind, arg = mc._classify_command("dm omar jbeli on Instagram: hi omar")
+    assert kind == "flow" and arg == ("dm", "omar jbeli", "Instagram", "hi omar")
+
+
 @check("route: multi-step -> task")
 def _():
     assert mc._classify_command("open brave;click search bar; type wassup")[0] == "task"
