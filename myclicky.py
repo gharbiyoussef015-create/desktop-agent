@@ -93,13 +93,19 @@ class FriendlyError(Exception):
 # ---------------------------------------------------------------------------
 # Step 1: screenshot (mss capture + Pillow downscale — the Muse tweak)
 # ---------------------------------------------------------------------------
-def screenshot_as_base64(max_width=MAX_WIDTH):
-    """Grab the primary screen, shrink it to max_width (None = full size).
+def _img_b64(img):
+    """PIL image -> base64 PNG string (the only encode step)."""
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
-    Returns (base64_png, (original_width, original_height)) — Phase 2 needs
-    the original size to convert the model's relative coordinates back to
-    real screen pixels for drawing the marker. Point mode uses full
-    resolution because precise coordinates need the detail.
+
+def screenshot_image(max_width=MAX_WIDTH):
+    """Grab the primary screen as a PIL image, shrunk to max_width.
+
+    Returns (img, (original_width, original_height)). Keeping the image in
+    memory (Step 3) avoids the PNG encode -> base64 -> decode round-trip
+    that used to happen before we even knew if vision would be needed.
     """
     with mss.mss() as sct:
         shot = sct.grab(sct.monitors[1])                 # primary monitor
@@ -110,10 +116,13 @@ def screenshot_as_base64(max_width=MAX_WIDTH):
     if max_width and img.width > max_width:              # <-- speed tweak
         ratio = max_width / img.width
         img = img.resize((max_width, int(img.height * ratio)), Image.LANCZOS)
+    return img, original_size
 
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("ascii"), original_size
+
+def screenshot_as_base64(max_width=MAX_WIDTH):
+    """Convenience wrapper: (base64_png, original_size) for describe mode."""
+    img, original_size = screenshot_image(max_width)
+    return _img_b64(img), original_size
 
 
 # ---------------------------------------------------------------------------
@@ -1612,7 +1621,9 @@ class MyClickyHybrid:
         try:
             # Full resolution for locating: precise coordinates need the detail
             # that the 1280px shrink (used for describe mode) throws away.
-            image_b64, _orig_size = screenshot_as_base64(max_width=1920)
+            # Keep the PIL image in memory; encode only when a consumer needs it.
+            screen_img, _orig_size = screenshot_image(max_width=1920)
+            image_b64 = _img_b64(screen_img)
             self.screen_size = _orig_size
         except Exception as error:
             self._show_window()
@@ -1637,17 +1648,15 @@ class MyClickyHybrid:
         ]
         self.has_screenshot = True
         self.set_answer("🎯 Locating '{}'...".format(target))
-        try:
-            locate_b64 = make_grid_b64(image_b64)   # grid version for the locator
-        except Exception:
-            locate_b64 = image_b64                    # fallback: clean screenshot
+        # Step 3: NO grid here. It is drawn in the worker only if the fast
+        # resolvers (UIA/OCR) miss and vision is actually invoked.
         if _cap_ctx:
             _cap_ctx.stages["capture"] = round((time.perf_counter() - _cap_t0) * 1000, 1)
         threading.Thread(
-            target=self._point_worker, args=(image_b64, locate_b64, target, mode, _cap_ctx), daemon=True
+            target=self._point_worker, args=(image_b64, screen_img, target, mode, _cap_ctx), daemon=True
         ).start()
 
-    def _point_worker(self, clean_b64, grid_b64, target, mode="point", ctx=None):
+    def _point_worker(self, clean_b64, screen_img, target, mode="point", ctx=None):
         if ctx is None and TIMING_ENABLED:
             ctx = _Timing()
         token = _timing_ctx.set(ctx) if ctx else None
@@ -1687,8 +1696,9 @@ class MyClickyHybrid:
                     ctx.path = "ocr"
 
             if not point:
+                # Vision invoked: NOW draw the grid (in memory, no round-trip)
                 def _do_vision_full():
-                    return ask_ollama_point_grid(grid_b64, target)
+                    return ask_ollama_point_grid(_img_b64(annotate_grid(screen_img)), target)
 
                 point = ctx.stage("vision_full", _do_vision_full) if ctx else _do_vision_full()
                 if ctx:
@@ -1697,17 +1707,14 @@ class MyClickyHybrid:
                 # coarse point and locate again inside the zoomed crop.
                 # Any failure here keeps the coarse point.
                 def _do_crop():
-                    img = Image.open(io.BytesIO(base64.b64decode(clean_b64)))
+                    img = screen_img
                     px = int(point[0] * img.width)
                     py = int(point[1] * img.height)
                     half = 300
                     left = max(0, min(img.width - 2 * half, px - half))
                     top = max(0, min(img.height - 2 * half, py - half))
                     crop = img.crop((left, top, left + 2 * half, top + 2 * half))
-                    buf = io.BytesIO()
-                    crop.save(buf, format="PNG")
-                    crop_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-                    lx, ly, label2 = ask_ollama_point_grid(make_grid_b64(crop_b64), target)
+                    lx, ly, label2 = ask_ollama_point_grid(_img_b64(annotate_grid(crop)), target)
                     gx = (left + lx * crop.width) / img.width
                     gy = (top + ly * crop.height) / img.height
                     return (gx, gy, label2)
