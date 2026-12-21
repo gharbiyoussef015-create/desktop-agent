@@ -1127,13 +1127,10 @@ class MyClickyHybrid:
         # box): no popup across the screen, no mouse travel to click Yes.
         confirm_row = tk.Frame(self.root, bg=BG)
         confirm_row.pack(fill="x", padx=14, pady=(8, 0))
-        self.confirm_label = tk.Label(
-            confirm_row, text="🖱 Click confirmation: —", bg=BG, fg=MUTED,
-            font=(FONT, 9), anchor="w",
-        )
-        self.confirm_label.pack(side="left")
+        # Pack the BUTTONS first so a long target label can never squeeze
+        # them out of the window; the label gets whatever width remains.
         self.confirm_yes_btn = tk.Button(
-            confirm_row, text="✅ Yes, click it",
+            confirm_row, text="✅ Yes",
             command=lambda: self._answer_click_confirm(True),
             bg=ACCENT, fg="white", activebackground=ACCENT_DARK,
             activeforeground="white", disabledforeground="#6b7280",
@@ -1149,6 +1146,11 @@ class MyClickyHybrid:
             padx=10, pady=4, cursor="hand2", font=(FONT, 9), state="disabled",
         )
         self.confirm_no_btn.pack(side="right", padx=(0, 6))
+        self.confirm_label = tk.Label(
+            confirm_row, text="🖱 Click confirmation: —", bg=BG, fg=MUTED,
+            font=(FONT, 9), anchor="w",
+        )
+        self.confirm_label.pack(side="left", fill="x", expand=True)
 
         self.answer = tk.Text(
             body, wrap="word", bg=PANEL, fg=FG, bd=0, padx=12, pady=10,
@@ -2061,7 +2063,8 @@ class MyClickyHybrid:
                         # Confirmation ON: marker + in-window Yes/No gate.
                         self._show_marker(x_frac, y_frac, label, duration_ms=30000)
                         self.confirm_label.configure(
-                            text="🖱 Click '{}' here? (x={:.0%}, y={:.0%})".format(label, x_frac, y_frac)
+                            text="🖱 Click '{}'?".format(
+                                (label[:26] + "…") if len(label) > 27 else label)
                         )
                         self._set_confirm_enabled(True)
                         self.set_answer(
