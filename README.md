@@ -102,6 +102,14 @@ You type / hotkey
   `open <known folder>` → direct path · `open <folder/icon>` → double-click ·
   `close`/`focus`/`search` → window & browser verbs · `;`-chains → Task runner.
 
+## Timing logs (opt-in)
+
+Set `MYCLICKY_TIMING=1` (or pass `--timing`) to append one JSON line per
+point/click request to `timing.log`: per-stage milliseconds (capture, UIA,
+OCR, each vision call), total, resolved path, outcome, and Ollama's own
+durations. Timings only — never screenshots, prompts, or responses.
+Off by default (roadmap Step 1, see `ROADMAP.md`).
+
 ## Safety & privacy
 
 - Screenshots are only taken when **you** press the hotkey or a command,

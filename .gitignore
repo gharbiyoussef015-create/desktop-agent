@@ -5,6 +5,8 @@
 __pycache__/
 *.py[cod]
 
+timing.log
+
 # Local test artifacts
 _test_*.py
 _*_check*.png

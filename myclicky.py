@@ -15,6 +15,7 @@ Press Ctrl+Alt+C anywhere -> screenshot -> answer in the little window.
 """
 
 import base64
+import contextvars
 import ctypes
 import io
 import json
@@ -23,6 +24,7 @@ import queue
 import shutil
 import re
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -114,6 +116,54 @@ def screenshot_as_base64(max_width=MAX_WIDTH):
 # ---------------------------------------------------------------------------
 # Step 2: talk to the local model (Ollama, with keep_alive + think off)
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Opt-in timing instrumentation (ROADMAP Step 1). Off unless MYCLICKY_TIMING=1
+# or --timing is passed. Logs ONLY stage names + ms + outcome to timing.log:
+# no screenshots, prompts, OCR text, responses, or window titles.
+# ---------------------------------------------------------------------------
+TIMING_ENABLED = os.environ.get("MYCLICKY_TIMING", "") not in ("", "0") or "--timing" in sys.argv
+_timing_ctx = contextvars.ContextVar("timing_ctx", default=None)
+_timing_seq = [0]
+
+
+class _Timing:
+    def __init__(self):
+        self.req = "req-{:04d}".format(_timing_seq[0] + 1)
+        _timing_seq[0] += 1
+        self.t0 = time.perf_counter()
+        self.stages = {}
+        self.ollama = []
+        self.path = None
+
+    def stage(self, name, fn):
+        if not TIMING_ENABLED:
+            return fn()
+        start = time.perf_counter()
+        try:
+            return fn()
+        finally:
+            self.stages[name] = round((time.perf_counter() - start) * 1000, 1)
+
+    def log(self, outcome):
+        if not TIMING_ENABLED:
+            return
+        rec = {
+            "req": self.req,
+            "path": self.path,
+            "outcome": outcome,
+            "stages_ms": self.stages,
+            "total_ms": round((time.perf_counter() - self.t0) * 1000, 1),
+        }
+        if self.ollama:
+            rec["ollama"] = self.ollama
+        line = json.dumps(rec)
+        try:
+            with open("timing.log", "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except Exception:
+            print(line)
+
+
 def ask_ollama(messages, model=None, temperature=0.2):
     """Send the conversation (screenshot inside) to Ollama. Returns answer text."""
     payload = {
@@ -125,6 +175,7 @@ def ask_ollama(messages, model=None, temperature=0.2):
         "options": {"temperature": temperature, "num_ctx": 8192},
     }
 
+    _call_t0 = time.perf_counter()
     try:
         response = requests.post(
             OLLAMA_URL, json=payload, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT)
@@ -168,6 +219,16 @@ def ask_ollama(messages, model=None, temperature=0.2):
         raise FriendlyError(
             "Ollama sent something that is not valid JSON:\n\n" + response.text[:600]
         )
+
+    if TIMING_ENABLED:   # record Ollama's own timings (ns -> ms); omit absent fields
+        ctx = _timing_ctx.get()
+        if ctx is not None:
+            entry = {}
+            for field in ("total_duration", "load_duration", "prompt_eval_duration", "eval_duration"):
+                if isinstance(data.get(field), (int, float)):
+                    entry[field.replace("_duration", "_ms")] = round(data[field] / 1e6, 1)
+            entry["wall_ms"] = round((time.perf_counter() - _call_t0) * 1000, 1)
+            ctx.ollama.append(entry)
 
     answer = (data.get("message") or {}).get("content", "").strip()
     if not answer:
@@ -735,7 +796,12 @@ def _ocr_locate(target, clean_b64):
                 seqnorm += _normalize_name(ws[j][0])
                 if seqnorm == qcore:
                     s = 100
-                elif len(seqnorm) >= 3 and (seqnorm in qcore or qcore in seqnorm):
+                elif len(seqnorm) >= 3 and seqnorm in qcore and len(seqnorm) >= 0.6 * len(qcore):
+                    # Substring match is fine for multi-word targets, but a
+                    # short fragment ("add" inside "address bar") must not
+                    # win — require at least 60% of the target covered.
+                    s = 85
+                elif len(seqnorm) >= 4 and qcore in seqnorm:
                     s = 85
                 else:
                     continue
@@ -1521,6 +1587,8 @@ class MyClickyHybrid:
         self.root.after(300, self._point_now, mode)
 
     def _point_now(self, mode="point"):
+        _cap_t0 = time.perf_counter()
+        _cap_ctx = _Timing() if TIMING_ENABLED else None
         try:
             # Full resolution for locating: precise coordinates need the detail
             # that the 1280px shrink (used for describe mode) throws away.
@@ -1553,39 +1621,62 @@ class MyClickyHybrid:
             locate_b64 = make_grid_b64(image_b64)   # grid version for the locator
         except Exception:
             locate_b64 = image_b64                    # fallback: clean screenshot
+        if _cap_ctx:
+            _cap_ctx.stages["capture"] = round((time.perf_counter() - _cap_t0) * 1000, 1)
         threading.Thread(
-            target=self._point_worker, args=(image_b64, locate_b64, target, mode), daemon=True
+            target=self._point_worker, args=(image_b64, locate_b64, target, mode, _cap_ctx), daemon=True
         ).start()
 
-    def _point_worker(self, clean_b64, grid_b64, target, mode="point"):
+    def _point_worker(self, clean_b64, grid_b64, target, mode="point", ctx=None):
+        if ctx is None and TIMING_ENABLED:
+            ctx = _Timing()
+        token = _timing_ctx.set(ctx) if ctx else None
+        outcome = "error"
         try:
             # Resolver chain (spec order): 1) UI Automation by control name
             # — exact + instant. 2) Windows OCR word match (~0.4s).
             # 3) Vision fallback: qwen3.5:4b reads a drawn grid, then a
             # 600x600 crop refines (ZonUI GGUF missed badly — see git history).
             sw, sh = self.screen_size or (1920, 1080)
+
+            def _do_uia():
+                return _uia_locate(target, sw, sh)
+
             try:
-                point = _uia_locate(target, sw, sh)
+                point = ctx.stage("uia", _do_uia) if ctx else _uia_locate(target, sw, sh)
             except Exception:
                 point = None
+            if point and ctx:
+                ctx.path = "uia"
 
             if not point:
-                try:
-                    point = _ocr_locate(target, clean_b64)   # resolver 2: OCR text
-                    if point:   # zoom-crop re-read tightens small-text centers
+                def _do_ocr():
+                    p = _ocr_locate(target, clean_b64)   # resolver 2: OCR text
+                    if p:   # zoom-crop re-read tightens small-text centers
                         try:
-                            point = _ocr_refine(clean_b64, target, point)
+                            p = _ocr_refine(clean_b64, target, p)
                         except Exception:
                             pass
+                    return p
+
+                try:
+                    point = ctx.stage("ocr", _do_ocr) if ctx else _do_ocr()
                 except Exception:
                     point = None
+                if point and ctx:
+                    ctx.path = "ocr"
 
             if not point:
-                point = ask_ollama_point_grid(grid_b64, target)
+                def _do_vision_full():
+                    return ask_ollama_point_grid(grid_b64, target)
+
+                point = ctx.stage("vision_full", _do_vision_full) if ctx else _do_vision_full()
+                if ctx:
+                    ctx.path = "vision"
                 # Crop refinement: zoom into a 600x600 window around the
                 # coarse point and locate again inside the zoomed crop.
                 # Any failure here keeps the coarse point.
-                try:
+                def _do_crop():
                     img = Image.open(io.BytesIO(base64.b64decode(clean_b64)))
                     px = int(point[0] * img.width)
                     py = int(point[1] * img.height)
@@ -1599,15 +1690,23 @@ class MyClickyHybrid:
                     lx, ly, label2 = ask_ollama_point_grid(make_grid_b64(crop_b64), target)
                     gx = (left + lx * crop.width) / img.width
                     gy = (top + ly * crop.height) / img.height
-                    point = (gx, gy, label2)
+                    return (gx, gy, label2)
+
+                try:
+                    point = ctx.stage("vision_crop", _do_crop) if ctx else _do_crop()
                 except Exception:
                     pass
+            outcome = "ok"
         except FriendlyError as error:
             self.events.put(("error", str(error)))
             return
         except Exception as error:
             self.events.put(("error", "Something unexpected went wrong:\n\n{}".format(error)))
             return
+        finally:
+            if ctx:
+                ctx.log(outcome)
+                _timing_ctx.reset(token)
         kind = "point_click" if mode == "click" else "point"
         self.events.put((kind, point))
 
