@@ -54,9 +54,9 @@ Built from three sources + our own experiments:
 - [x] Piper voice loaded via API (not CLI per turn); synthesize answer → play (winsound) → delete temp WAV. Skips while recording; ⏹ Stop silences playback; "Speak answers" checkbox (default off).
 - **Verify:** standalone synthesis + playback ✅ (0.6 s load · 1.4 s synth · 3.7 s play, temp file deleted); in-app path uses the same functions behind the checkbox; failure falls back silently to text.
 
-## Step 9 — Barge-in interruption (your vision seq.)
-- [ ] Always-listening VAD + cancel token checked between every task step; stale locate results discarded after cancel.
-- **Verify:** mid-task `stop` voice → sequence halts within one step; resume/redirect command works.
+## Step 9 — Barge-in interruption (your vision seq.) ✅ DONE
+- [x] Mic listens ONLY while there is something to interrupt (task running, locating, pending click); energy VAD segments speech, Whisper transcribes, stop words (stop/cancel/abort/wait/hold on/enough) trigger the same cancel path as ⏹; stale locate results discarded; ignores his own voice while speaking and manual recordings; thread-safe shared Whisper.
+- **Verify:** spoken "stop now, cancel this" WAV transcribed and matched ✅; voice_stop during an in-flight locate → busy cleared, result discarded, no pending click ✅; live mic test is yours (say "stop" while a task runs).
 
 ## Step 10 — Guided social flows (supervised, your Phase-10)
 - [ ] Named-recipient flows (e.g. Instagram DM): search-by-name instead of scrolling, screenshot-verify recipient header + exact text before Send, human confirms.

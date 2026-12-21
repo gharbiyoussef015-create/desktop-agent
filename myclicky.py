@@ -1052,6 +1052,9 @@ class MyClickyHybrid:
         self._whisper = None           # faster-whisper model, loaded once
         self._piper = None             # Piper TTS voice, loaded once
         self.speaking = False         # True while an answer is being spoken
+        self._whisper_lock = threading.Lock()   # one Whisper user at a time
+        self._barge_stop = False       # set on close to end the barge thread
+        threading.Thread(target=self._barge_loop, daemon=True, name="barge-in").start()
         self.pending_target = None     # what the user typed (for "open" -> double-click)
         self._locate_target = None     # target text for the in-flight locate
         self.task_steps = []           # Phase 4: remaining (action, arg) steps
@@ -1380,6 +1383,68 @@ class MyClickyHybrid:
         self.status.configure(text="🎙 Transcribing {:.1f}s locally...".format(seconds))
         threading.Thread(target=self._transcribe_worker, args=(audio,), daemon=True).start()
 
+    # ---- Phase 9: barge-in (interrupt by voice while busy) ---------------------
+    def _barge_loop(self):
+        """While busy, listen for spoken stop words; run them through Stop.
+
+        Only active when there is something to interrupt (task running,
+        locating, or a pending click confirmation). Ignores his own voice
+        (speaking) and manual recordings. Everything stays local.
+        """
+        try:
+            import numpy as np
+            import sounddevice as sd
+        except Exception:
+            return
+        while not self._barge_stop:
+            busy = self.busy or self.task_running or self.pending_click is not None
+            if not busy or self.recording or self.speaking:
+                time.sleep(0.3)
+                continue
+            frames = []
+            speech_blocks = 0
+            silence_blocks = 0
+            try:
+                with sd.InputStream(samplerate=16000, channels=1, dtype="float32") as stream:
+                    while (self.busy or self.task_running or self.pending_click is not None):
+                        if self._barge_stop or self.recording or self.speaking:
+                            break
+                        data, _overflow = stream.read(400)   # 25 ms
+                        rms = float(np.sqrt(np.mean(data ** 2)))
+                        if rms > 0.02:
+                            speech_blocks += 1
+                            silence_blocks = 0
+                            frames.append(data.copy())
+                        elif speech_blocks:
+                            silence_blocks += 1
+                            frames.append(data.copy())
+                        if speech_blocks and silence_blocks > 28:   # ~0.7 s pause
+                            break
+                        if len(frames) > 200:                        # max ~5 s
+                            break
+            except Exception:
+                time.sleep(1.0)
+                continue
+            if speech_blocks < 4 or not frames:   # too short to be words
+                continue
+            audio = np.concatenate([f.reshape(-1) for f in frames]).astype(np.float32)
+            text = self._whisper_text(audio)
+            if text and re.search(r"\b(stop|cancel|abort|wait|hold on|enough)\b", text.lower()):
+                self.events.put(("voice_stop", text))
+
+    def _whisper_text(self, audio):
+        """Transcribe with the shared Whisper model (thread-safe)."""
+        try:
+            with self._whisper_lock:
+                if self._whisper is None:
+                    from faster_whisper import WhisperModel
+
+                    self._whisper = WhisperModel("base", device="cpu", compute_type="int8")
+                segments, _info = self._whisper.transcribe(audio, language="en", vad_filter=True)
+                return " ".join(s.text.strip() for s in segments).strip()
+        except Exception:
+            return ""
+
     # ---- Phase 8: voice out (Piper TTS) ----------------------------------------
     def speak(self, text):
         """Speak an answer locally (worker thread). Skips while recording."""
@@ -1423,12 +1488,7 @@ class MyClickyHybrid:
                 # near-silent: Whisper hallucinates phrases on silence
                 self.events.put(("voice_text", ""))
                 return
-            if self._whisper is None:
-                from faster_whisper import WhisperModel
-
-                self._whisper = WhisperModel("base", device="cpu", compute_type="int8")
-            segments, _info = self._whisper.transcribe(audio, language="en", vad_filter=True)
-            text = " ".join(s.text.strip() for s in segments).strip()
+            text = self._whisper_text(audio)
         except Exception as error:
             self.events.put(("voice_error", str(error)))
             return
@@ -2119,6 +2179,10 @@ class MyClickyHybrid:
                         # wait for the 5s marker to disappear before the next
                         # step screenshots (it would photograph the marker!)
                         self.root.after(5600, self._run_next_task_step)
+                elif kind == "voice_stop":
+                    heard = (value or "")[:60]
+                    self.stop_all()
+                    self.status.configure(text="✋ Interrupted by voice: \u201c{}\u201d".format(heard))
                 elif kind == "voice":
                     self.toggle_voice()
                 elif kind == "voice_text":
@@ -2149,6 +2213,7 @@ class MyClickyHybrid:
         self.root.after(100, self._poll_events)
 
     def close(self):
+        self._barge_stop = True
         self.root.destroy()
 
 
