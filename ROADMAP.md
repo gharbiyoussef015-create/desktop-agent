@@ -36,10 +36,10 @@ Built from three sources + our own experiments:
 - [x] Candidates: 1920 full-screen; 1280; foreground-window crop. Same labeled targets, hit rate + median latency each.
 - **Result:** 1920 → median 35.1 s · **1280 → median 15.9 s (2.2× faster), identical model answers** · window crop → 35.0 s (foreground window was maximized, so the crop saved nothing; only useful for small windows). Adopted: the **vision path now sends 1280-wide images** (OCR/UIA keep full resolution for small text). Caveat: single-sample variance exists (a smoke run gave 28.9 s/miss then 27.4 s/hit) — the A/B medians are the evidence.
 
-## Step 6 — Verifier + golden test set (Claude spec)
-- [ ] Post-action checks (window appeared/title changed/screen diff) with one retry on failure.
-- [ ] `tests/test_requests.md`: 15–20 requests with expected outcomes; runner script reports pass/fail + median ms.
-- **Verify:** test set green on the trophy list; a deliberately wrong click gets caught by verifier.
+## Step 6 — Verifier + golden test set (Claude spec) ✅ DONE
+- [x] Post-action checks (region screen-diff > 0.2% changed pixels) with one retry on failure; result shown in the answer text.
+- [x] `tests/test_golden.py`: 22 checks (router 8, task parser 4, paths/apps 3, coordinate validation 6, normalize 1); dependency-free runner reports PASS/FAIL + median ms.
+- **Verify:** golden suite 22/22 green; live click on the Confirm-clicks checkbox reported "✅ verified (screen changed)"; change detector unit-tested (identical → no, red rectangle → yes, single pixel → no). Note: a "dead" title-bar click correctly reported a change (focus highlight) — the verifier was right, the test target was wrong.
 
 ## Step 7 — Voice in (push-to-talk, faster-whisper)
 - [ ] Hold-to-talk hotkey → record WAV → transcribe (Whisper `base`, CPU int8, loaded once at startup) → show transcript for review → feed existing router. Mic off while speaking. Temp files deleted.

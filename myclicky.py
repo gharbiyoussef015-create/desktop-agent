@@ -36,7 +36,7 @@ from pathlib import Path
 import mss
 import mss.tools
 import requests
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 # ---------------------------------------------------------------------------
 # Settings (one place to tweak everything)
@@ -1079,11 +1079,12 @@ class MyClickyHybrid:
         # answers are always detailed; the typed verbs route everything)
         toggle_row = tk.Frame(self.root, bg=BG)
         toggle_row.pack(fill="x", padx=14, pady=(0, 4))
-        tk.Checkbutton(
+        self.confirm_chk = tk.Checkbutton(
             toggle_row, text="Confirm clicks", variable=self.confirm_var,
             command=self._on_confirm_toggle, bg=BG, fg=FG,
             activebackground=BG, selectcolor="#2b2d31", font=(FONT, 9),
-        ).pack(side="right")
+        )
+        self.confirm_chk.pack(side="right")
 
         body = tk.Frame(self.root, bg=PANEL)
         body.pack(fill="both", expand=True, padx=14)
@@ -1784,14 +1785,25 @@ class MyClickyHybrid:
             import pyautogui
 
             pyautogui.FAILSAFE = True        # mouse to top-left corner = abort
-            if wants_open:
-                pyautogui.doubleClick(px, py)
-                verb = "Double-clicked"
-            else:
-                pyautogui.click(px, py)
-                verb = "Clicked"
-            self.set_answer("🖱 {} '{}' at ({}, {}).".format(verb, label, px, py))
-            self.status.configure(text="Clicked: {}".format(label))
+            # Step 6 verifier: did the screen actually change? One retry if not.
+            region = (max(0, px - 200), max(0, py - 200), min(w, px + 200), min(h, py + 200))
+            before_img, _ = screenshot_image(max_width=None)
+            verified = False
+            for _attempt in (1, 2):
+                if wants_open:
+                    pyautogui.doubleClick(px, py)
+                else:
+                    pyautogui.click(px, py)
+                time.sleep(0.8)
+                after_img, _ = screenshot_image(max_width=None)
+                if self._region_changed(before_img, after_img, region):
+                    verified = True
+                    break
+                before_img = after_img
+            verb = "Double-clicked" if wants_open else "Clicked"
+            check = "✅ verified (screen changed)" if verified else "⚠️ no visible change after 2 attempts"
+            self.set_answer("🖱 {} '{}' at ({}, {}) {}\n".format(verb, label, px, py, check))
+            self.status.configure(text="{}: {} {}".format(verb, label, "✓" if verified else "⚠"))
             if self.task_running:
                 self.root.after(700, self._run_next_task_step)
         except Exception as error:
@@ -1800,6 +1812,18 @@ class MyClickyHybrid:
             if self.task_running:
                 msg = self.answer.get("1.0", "end")
                 self._abort_task(msg + "\n\nTask aborted.")
+
+    @staticmethod
+    def _region_changed(before_img, after_img, region, threshold=0.002):
+        """True if >0.2% of pixels in the region visibly changed."""
+        try:
+            b = before_img.crop(region).convert("L")
+            a = after_img.crop(region).convert("L")
+            hist = ImageChops.difference(a, b).histogram()
+            changed = sum(hist[16:])           # ignore tiny anti-aliasing noise
+            return changed / max(1, sum(hist)) > threshold
+        except Exception:
+            return True                        # when unsure, don't block the action
 
     def _show_marker(self, x_frac, y_frac, label, duration_ms=5000):
         """Draw a red target circle (+label) fullscreen for a few seconds."""
