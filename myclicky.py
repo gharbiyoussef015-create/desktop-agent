@@ -1046,6 +1046,7 @@ class MyClickyHybrid:
         self.screen_size = None        # (w, h) of last screenshot, for click coords
         self.pending_click = None      # (label, x_frac, y_frac) awaiting Yes/No
         self._stopped = False         # universal Stop: discard in-flight results
+        self._order_gen = 0           # bumps per new order; stale results discarded
         self.recording = False        # Phase 7: mic recording in progress
         self.rec_stream = None
         self.rec_frames = []
@@ -1056,7 +1057,6 @@ class MyClickyHybrid:
         self._barge_stop = False       # set on close to end the barge thread
         threading.Thread(target=self._barge_loop, daemon=True, name="barge-in").start()
         self.pending_target = None     # what the user typed (for "open" -> double-click)
-        self._locate_target = None     # target text for the in-flight locate
         self.task_steps = []           # Phase 4: remaining (action, arg) steps
         self.task_total = 0
         self.task_running = False
@@ -1216,8 +1216,9 @@ class MyClickyHybrid:
         self.answer.see("1.0")
 
     def _set_buttons(self, enabled):
-        state = "normal" if enabled else "disabled"
-        self.ask_btn.configure(state=state)   # the single ▶ Do it button
+        # ▶ Do it stays available even while busy: pressing it with a new
+        # order interrupts the current one (typed barge-in).
+        self.ask_btn.configure(state="normal")
 
     def _show_window(self):
         self.root.deiconify()
@@ -1275,11 +1276,16 @@ class MyClickyHybrid:
         things separated by ';'    -> multi-step Task runner
         anything else              -> ask about the screen (follow-up)
         """
-        if self.busy:
-            return
         text = self.question.get().strip()
         if not text:
             return
+        if self.busy or self.task_running or self.pending_click is not None:
+            # A new order SUPERSEDES the current one (typed barge-in):
+            # cancel it, then run what the user just asked.
+            self.stop_all()
+            if re.match(r"^(stop|cancel|abort)\b", text, flags=re.IGNORECASE):
+                return
+        self._order_gen += 1          # everything older than this is stale
         kind, arg = _classify_command(text)
 
         if kind == "task":
@@ -1537,10 +1543,12 @@ class MyClickyHybrid:
         url = "https://www.google.com/search?q=" + quote_plus(query)
         self.set_answer("🔎 Searching for '{}'...\n({})".format(query, launched))
         self.status.configure(text="Searching: {}".format(query))
-        self.root.after(1500, self._type_search_url, url, from_task)
+        self.root.after(1500, self._type_search_url, url, from_task, self._order_gen)
         return True
 
-    def _type_search_url(self, url, from_task=False):
+    def _type_search_url(self, url, from_task=False, gen=0):
+        if gen != self._order_gen:
+            return   # superseded by a newer order
         try:
             import pyautogui
 
@@ -1552,9 +1560,11 @@ class MyClickyHybrid:
             if self.task_running:
                 self._abort_task("Task aborted: could not open a browser tab.")
             return
-        self.root.after(700, self._finish_search, url, from_task)
+        self.root.after(700, self._finish_search, url, from_task, gen)
 
-    def _finish_search(self, url, from_task=False):
+    def _finish_search(self, url, from_task=False, gen=0):
+        if gen != self._order_gen:
+            return   # superseded by a newer order
         try:
             import pyautogui
 
@@ -1815,7 +1825,6 @@ class MyClickyHybrid:
             return
         self._stopped = False           # a new order un-cancels
         target = (target_override or self.question.get()).strip()
-        self._locate_target = target
         if not target:
             self.status.configure(
                 text="Type what to point at in the box first, e.g. 'the blue Capture button'."
@@ -1827,9 +1836,11 @@ class MyClickyHybrid:
         self.status.configure(text="Locating: {}".format(target))
         self.root.update_idletasks()
         self.root.withdraw()                       # hide so we don't photograph ourselves
-        self.root.after(300, self._point_now, mode)
+        # Pass target/mode explicitly (no shared state): a superseding order
+        # must never change what the older, in-flight step is looking for.
+        self.root.after(300, self._point_now, mode, target)
 
-    def _point_now(self, mode="point"):
+    def _point_now(self, mode="point", target=None):
         _cap_t0 = time.perf_counter()
         _cap_ctx = _Timing() if TIMING_ENABLED else None
         try:
@@ -1851,8 +1862,7 @@ class MyClickyHybrid:
             return
 
         self._show_window()
-        target = self._locate_target or self.question.get().strip()
-        self._locate_target = None
+        target = target or self.question.get().strip()
         self.pending_target = target
         self.question.delete(0, "end")            # consumed, like a sent question
         self.history = [
@@ -1866,10 +1876,10 @@ class MyClickyHybrid:
         if _cap_ctx:
             _cap_ctx.stages["capture"] = round((time.perf_counter() - _cap_t0) * 1000, 1)
         threading.Thread(
-            target=self._point_worker, args=(image_b64, screen_img, target, mode, _cap_ctx), daemon=True
+            target=self._point_worker, args=(image_b64, screen_img, target, mode, _cap_ctx, self._order_gen), daemon=True
         ).start()
 
-    def _point_worker(self, clean_b64, screen_img, target, mode="point", ctx=None):
+    def _point_worker(self, clean_b64, screen_img, target, mode="point", ctx=None, gen=0):
         if ctx is None and TIMING_ENABLED:
             ctx = _Timing()
         token = _timing_ctx.set(ctx) if ctx else None
@@ -1950,7 +1960,7 @@ class MyClickyHybrid:
                 ctx.log(outcome)
                 _timing_ctx.reset(token)
         kind = "point_click" if mode == "click" else "point"
-        self.events.put((kind, point))
+        self.events.put((kind, (point, gen)))
 
     def _on_confirm_toggle(self):
         if self.confirm_var.get():
@@ -2097,9 +2107,10 @@ class MyClickyHybrid:
         self.set_answer(message)
         self.status.configure(text="Talking to Ollama on localhost...")
         messages = list(self.history)
-        threading.Thread(target=self._worker, args=(messages,), daemon=True).start()
+        gen = self._order_gen
+        threading.Thread(target=self._worker, args=(messages, gen), daemon=True).start()
 
-    def _worker(self, messages):
+    def _worker(self, messages, gen=0):
         try:
             answer = ask_ollama(messages)
         except FriendlyError as error:
@@ -2108,7 +2119,7 @@ class MyClickyHybrid:
         except Exception as error:
             self.events.put(("error", "Something unexpected went wrong:\n\n{}".format(error)))
             return
-        self.events.put(("answer", answer))
+        self.events.put(("answer", (answer, gen)))
 
     def _poll_events(self):
         try:
@@ -2126,11 +2137,14 @@ class MyClickyHybrid:
                     self._set_buttons(True)
                     continue
                 if kind == "answer":
-                    self.history.append({"role": "assistant", "content": value})
-                    self.set_answer(value)
+                    answer_text, gen = value
+                    if gen != self._order_gen:
+                        continue   # superseded by a newer order: discard
+                    self.history.append({"role": "assistant", "content": answer_text})
+                    self.set_answer(answer_text)
                     self.status.configure(text="Answer ready - ask a follow-up if you like.")
                     if self.speak_var.get():
-                        self.speak(value)
+                        self.speak(answer_text)
                 elif kind == "error":
                     if self.history and self.history[-1]["role"] == "user":
                         self.history.pop()
@@ -2138,7 +2152,9 @@ class MyClickyHybrid:
                     self.set_answer(value)
                     self.status.configure(text="Could not get an answer.")
                 elif kind == "point_click":
-                    x_frac, y_frac, label = value
+                    (x_frac, y_frac, label), gen = value
+                    if gen != self._order_gen:
+                        continue   # superseded by a newer order: discard
                     self.pending_click = (label, x_frac, y_frac)
                     if self.confirm_var.get():
                         # Confirmation ON: marker + in-window Yes/No gate.
@@ -2167,7 +2183,9 @@ class MyClickyHybrid:
                         self.status.configure(text="Auto-clicking (confirmation off)...")
                         self.root.after(700, lambda: self._answer_click_confirm(True))
                 elif kind == "point":
-                    x_frac, y_frac, label = value
+                    (x_frac, y_frac, label), gen = value
+                    if gen != self._order_gen:
+                        continue   # superseded by a newer order: discard
                     self._show_marker(x_frac, y_frac, label)
                     self.set_answer(
                         "🎯 {} — red circle on your screen for 5 seconds.\n"
