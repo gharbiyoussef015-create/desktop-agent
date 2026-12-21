@@ -34,7 +34,8 @@ Built from three sources + our own experiments:
 
 ## Step 5 — Image-size / foreground-window crop A/B (wave 1 #4) ✅ DONE
 - [x] Candidates: 1920 full-screen; 1280; foreground-window crop. Same labeled targets, hit rate + median latency each.
-- **Result:** 1920 → median 35.1 s · **1280 → median 15.9 s (2.2× faster), identical model answers** · window crop → 35.0 s (foreground window was maximized, so the crop saved nothing; only useful for small windows). Adopted: the **vision path now sends 1280-wide images** (OCR/UIA keep full resolution for small text). Caveat: single-sample variance exists (a smoke run gave 28.9 s/miss then 27.4 s/hit) — the A/B medians are the evidence.
+- **Result:** 1920 → median 35.1 s · **1280 → median 15.9 s (2.2× faster), identical model answers** · window crop → 35.0 s (foreground window was maximized, so the crop saved nothing; only useful for small windows).
+- **Decision (user, Dec 21):** 1280 was adopted for speed, then **reverted back to full 1920** because the user found aim worse in practice. Lesson: a two-target A/B isn't enough evidence for an accuracy trade-off; when in doubt, keep precision and optimize the model side instead.
 
 ## Step 6 — Verifier + golden test set (Claude spec) ✅ DONE
 - [x] Post-action checks (region screen-diff > 0.2% changed pixels) with one retry on failure; result shown in the answer text.

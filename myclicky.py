@@ -1795,15 +1795,10 @@ class MyClickyHybrid:
 
             if not point:
                 # Vision invoked: NOW draw the grid (in memory, no round-trip).
-                # Step 5 A/B: 1280-wide is 2.2x faster (15.9s vs 35.1s) with
-                # identical answers. OCR above keeps full resolution for
-                # small text; only what the vision model sees is shrunk.
+                # Full resolution (1920) for precision — the 1280 shrink was
+                # measured faster but the user preferred the sharper aim.
                 def _do_vision_full():
-                    small = screen_img
-                    if small.width > 1280:
-                        ratio = 1280 / small.width
-                        small = small.resize((1280, int(small.height * ratio)), Image.LANCZOS)
-                    return ask_ollama_point_grid(_img_b64(annotate_grid(small)), target)
+                    return ask_ollama_point_grid(_img_b64(annotate_grid(screen_img)), target)
 
                 point = ctx.stage("vision_full", _do_vision_full) if ctx else _do_vision_full()
                 if ctx:
