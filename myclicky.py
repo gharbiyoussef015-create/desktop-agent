@@ -1044,6 +1044,7 @@ class MyClickyHybrid:
         self.marker = None             # Phase 2 overlay window, when showing
         self.screen_size = None        # (w, h) of last screenshot, for click coords
         self.pending_click = None      # (label, x_frac, y_frac) awaiting Yes/No
+        self._stopped = False         # universal Stop: discard in-flight results
         self.recording = False        # Phase 7: mic recording in progress
         self.rec_stream = None
         self.rec_frames = []
@@ -1187,11 +1188,11 @@ class MyClickyHybrid:
         ).pack(side="right")
 
         self.stop_btn = tk.Button(
-            footer, text="⏹ Stop task", command=self.stop_task,
+            footer, text="⏹ Stop", command=self.stop_all,
             bg="#7a1f1f", fg="white", activebackground="#9a2a2a",
             activeforeground="white", disabledforeground="#6b7280",
             relief="flat", bd=0, padx=10, pady=4, cursor="hand2",
-            font=(FONT, 9, "bold"), state="disabled",
+            font=(FONT, 9, "bold"),
         )
         self.stop_btn.pack(side="right", padx=(0, 6))
 
@@ -1219,6 +1220,7 @@ class MyClickyHybrid:
     def capture(self):
         if self.busy:
             return
+        self._stopped = False          # a new order un-cancels
         self.busy = True
         self._set_buttons(False)
         self.set_answer("Taking a screenshot...")
@@ -1329,6 +1331,7 @@ class MyClickyHybrid:
         except Exception as error:
             self.status.configure(text="Mic libraries missing: {}".format(error))
             return
+        self._stopped = False          # a new order un-cancels
         self.rec_frames = []
         try:
             def callback(indata, frames, time_info, status):
@@ -1463,6 +1466,7 @@ class MyClickyHybrid:
     def ask_followup(self):
         if self.busy:
             return
+        self._stopped = False          # a new order un-cancels
         question = self.question.get().strip()
         if not question:
             return
@@ -1542,7 +1546,6 @@ class MyClickyHybrid:
         self.task_running = True
         self.busy = True
         self._set_buttons(False)
-        self.stop_btn.configure(state="normal")
         listing = "\n".join(
             "{}. {} {}".format(i + 1, a, arg) for i, (a, arg) in enumerate(steps)
         )
@@ -1558,7 +1561,6 @@ class MyClickyHybrid:
             self.task_running = False
             self.busy = False
             self._set_buttons(True)
-            self.stop_btn.configure(state="disabled")
             self.set_answer("✅ Task complete — all {} step(s) done.".format(self.task_total))
             self.status.configure(text="Task complete.")
             return
@@ -1667,13 +1669,24 @@ class MyClickyHybrid:
         self._set_confirm_enabled(False)
         self.busy = False
         self._set_buttons(True)
-        self.stop_btn.configure(state="disabled")
         if message:
             self.set_answer(message)
-            self.status.configure(text="Task stopped.")
+            self.status.configure(text="Stopped.")
 
-    def stop_task(self):
-        self._abort_task("⏹ Task stopped by you. Remaining steps cancelled — nothing else will run.")
+    def stop_all(self):
+        """Universal Stop: cancels tasks, in-flight locates, pending clicks
+        and voice recording alike."""
+        self._stopped = True
+        if self.recording:                 # cancel the recording, discard audio
+            self.recording = False
+            try:
+                self.rec_stream.stop()
+                self.rec_stream.close()
+            except Exception:
+                pass
+            self.rec_stream = None
+            self.rec_frames = []
+        self._abort_task("⏹ Stopped. Nothing else will run.")
 
     # ---- Phase 2: point at something on screen --------------------------------
     def point_at(self, mode="point", target_override=None):
@@ -1685,6 +1698,7 @@ class MyClickyHybrid:
         """
         if self.busy:
             return
+        self._stopped = False           # a new order un-cancels
         target = (target_override or self.question.get()).strip()
         self._locate_target = target
         if not target:
@@ -1719,7 +1733,6 @@ class MyClickyHybrid:
             if self.task_running:
                 self.task_running = False
                 self.task_steps = []
-                self.stop_btn.configure(state="disabled")
             return
 
         self._show_window()
@@ -1846,7 +1859,7 @@ class MyClickyHybrid:
 
     def _answer_click_confirm(self, yes):
         """Phase 3 safety gate, answered with the in-window Yes/No buttons."""
-        if self.pending_click is None:
+        if self.pending_click is None or self._stopped:
             return
         label, x_frac, y_frac = self.pending_click
         self.pending_click = None
@@ -1991,6 +2004,17 @@ class MyClickyHybrid:
         try:
             while True:
                 kind, value = self.events.get_nowait()
+                if kind in ("point", "point_click") and self._stopped:
+                    # Stop was pressed while locating: discard this result.
+                    self.status.configure(text="⏹ Stopped before acting.")
+                    self.busy = False
+                    self._set_buttons(True)
+                    continue
+                if kind == "answer" and self._stopped:
+                    self.status.configure(text="⏹ Stopped before showing the answer.")
+                    self.busy = False
+                    self._set_buttons(True)
+                    continue
                 if kind == "answer":
                     self.history.append({"role": "assistant", "content": value})
                     self.set_answer(value)
@@ -2066,7 +2090,6 @@ class MyClickyHybrid:
                 if kind == "error" and self.task_running:
                     self.task_running = False
                     self.task_steps = []
-                    self.stop_btn.configure(state="disabled")
                 self.busy = False
                 self._set_buttons(True)
         except queue.Empty:

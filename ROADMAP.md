@@ -45,6 +45,10 @@ Built from three sources + our own experiments:
 - [x] `Ctrl+Alt+V` toggle-to-talk (press to record, press again to stop; toggle chosen over hold because our hotkey gives key-press only) → in-memory recording (sounddevice, 16 kHz) → transcribe (Whisper `base`, CPU int8, loaded once per session, VAD filter + silence guard) → transcript put in the box for **review before Enter**. No temp files (audio never touches disk).
 - **Verify:** synthetic speech WAV → transcript in 0.7 s ✅; live mic recording → transcribe round-trip through the app ✅ (silence correctly avoided a hallucinated transcript after the guard); content accuracy for real speech pending your voice test; typed input untouched ✅.
 
+## Step 7b — Universal Stop (user request) ✅ DONE
+- [x] "Stop task" → **⏹ Stop**, always enabled, cancels EVERYTHING: running task steps, an in-flight locate (its result is discarded), a pending click confirmation, an in-flight answer, and voice recording.
+- **Verify:** Stop during locate → busy cleared, late result discarded ("Stopped before acting"), confirm buttons stayed disabled, pending_click None.
+
 ## Step 8 — Voice out (Piper TTS)
 - [ ] Piper voice loaded via API (not CLI per turn); synthesize answer → play → delete temp WAV. Mic disabled during playback.
 - **Verify:** spoken answer matches on-screen text; no feedback loop; failure falls back to silent text.
