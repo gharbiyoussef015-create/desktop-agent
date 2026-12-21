@@ -11,13 +11,13 @@ Built from three sources + our own experiments:
 
 ---
 
-## Step 1 — Timing instrumentation (wave 2) 🔧 ← START HERE
+## Step 1 — Timing instrumentation (wave 2) 🔧 ✅ DONE (vision-path log line pending one trophy run)
 - [x] `MYCLICKY_TIMING=1` env flag (also `--timing` CLI arg); off by default; monotonic clock; per-request ID (`req-####`).
 - [x] Stages timed separately, omitted (never 0 ms) when skipped: `capture`, `image_prep`, `uia`, `ocr`, `vision_full`, `vision_crop`, `overlay`, `total`. (`image_prep`/`overlay` folded into capture calls for now — no separate stage exists in current code paths.)
 - [x] Each Ollama call: wall-clock ms + `total_duration/load_duration/prompt_eval_duration/eval_duration` (ns→ms) when present in response; missing fields omitted; request/streaming untouched.
 - [x] One JSON line per request to `timing.log` (stderr fallback): `{req, path: uia|ocr|vision, outcome, stages:{...}, ollama:[{...}], total_ms}`. Timings/stage names/outcome only — no screenshots, prompts, OCR text, titles, or responses.
 - [x] Failure/timeout paths log elapsed + outcome too; error propagation unchanged.
-- **Verify:** (a) flag off → zero extra output, behavior identical ✅ (worker test: no `timing.log` created); (b) one UIA hit logs `path:uia`, no `vision_*` keys — pending live GUI run; (c) one OCR hit (`Password generator` aim) logs `path:ocr` — worker-path test passed (uia 1116ms + ocr 445ms, total 1561ms on a chat-screen target); (d) one vision fallback logs both vision calls with Ollama fields present — pending the RapidTables trophy re-run with timing on (session relaunched with `MYCLICKY_TIMING=1`); (e) no content strings in log — by construction (stages/outcome/numbers only).
+- **Verify:** (a) flag off → zero extra output, behavior identical ✅ (worker test: no `timing.log` created); (b) one UIA hit logs `path:uia`, no `vision_*` keys ✅ (live GUI run: `capture 381ms + uia 888ms = 1269ms total`, Dec 21); (c) one OCR hit logs `path:ocr` ✅ (worker-path test: uia 1116ms + ocr 445ms, total 1561ms); (d) one vision fallback logs both vision calls with Ollama fields present — pending the green-`+` trophy re-run with timing on; (e) no content strings in log — by construction (stages/outcome/numbers only) ✅.
 
 ## Step 2 — Coordinate + prompt hardening (wave 3)
 - [ ] `_parse_point_answer`: reject bool/NaN/inf/non-numeric, clamp/reject outside [0,1000]; accept `[min,max]` boxes (proven real) → midpoint.
