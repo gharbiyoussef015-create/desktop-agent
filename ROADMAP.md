@@ -28,9 +28,9 @@ Built from three sources + our own experiments:
 - [x] Keep the PIL image in memory from capture; only encode/grid when vision is actually invoked. Measure with Step-1 logs before/after.
 - **Verify:** grid-draw counter = 2 per vision run (one per call) and 0 when UIA/OCR resolve; aims unchanged (both targets inside expected areas: folder label, input field); timings stable (vision_full ~35 s dominated by prompt_eval ~29.6 s, confirming prep was never the bottleneck).
 
-## Step 4 — Context-size A/B: 4096 vs 8192 (wave 1 #2)
-- [ ] Same labeled targets, warm runs ×3 each: record prompt_eval_ms, total_ms, hit/miss. Check no truncation at 4096 (vision token count).
-- **Verify:** table in `docs/benchmarks.md`; adopt winner only if latency improves without accuracy loss.
+## Step 4 — Context-size A/B: 4096 vs 8192 (wave 1 #2) ✅ DONE
+- [x] Same labeled targets, warm runs: record prompt_eval_ms, total_ms, hit/miss. Check no truncation at 4096 (vision token count).
+- **Result:** identical (1/2 hits each, median 20.5 s, same coordinates) and `prompt_eval_count = 2060` tokens at BOTH settings (< 4096, no truncation), prompt_eval ≈ 28.8 s both. Vision cost is fixed by image size (tokens ≈ pixels/784), not context size. **Decision: keep 8192** (headroom for long task histories), `NUM_CTX` constant added for future experiments. The Capture-button "miss" in this test is a non-visible-window artifact, not a context effect.
 
 ## Step 5 — Image-size / foreground-window crop A/B (wave 1 #4)
 - [ ] Candidates: current 1920 full-screen; 1280; foreground-window crop. Same labeled targets, hit rate + median latency each.

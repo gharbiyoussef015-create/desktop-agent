@@ -45,6 +45,7 @@ MODEL = "qwen3.5:4b"                 # talk/describe brain (already downloaded)
 OLLAMA_URL = "http://localhost:11434/api/chat"
 MAX_WIDTH = 1280                     # shrink screenshots -> faster answers
 KEEP_ALIVE = "30m"                   # keep model loaded between questions
+NUM_CTX = 8192                      # context window (Step 4 A/B: 4096 vs 8192)
 CONNECT_TIMEOUT = 5                  # waiting for Ollama to pick up
 READ_TIMEOUT = 300                   # waiting for the answer (first load is slow)
 
@@ -184,7 +185,7 @@ def ask_ollama(messages, model=None, temperature=0.2):
         "stream": False,
         "think": False,                  # direct answer, no long internal reasoning
         "keep_alive": KEEP_ALIVE,        # stay loaded in RAM for 30 min
-        "options": {"temperature": temperature, "num_ctx": 8192},
+        "options": {"temperature": temperature, "num_ctx": NUM_CTX},
     }
 
     _call_t0 = time.perf_counter()
