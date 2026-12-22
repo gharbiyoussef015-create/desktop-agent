@@ -1059,7 +1059,7 @@ class MyClickyHybrid:
         self.has_screenshot = False
         self.marker = None             # Phase 2 overlay window, when showing
         self.screen_size = None        # (w, h) of last screenshot, for click coords
-        self.pending_click = None      # (label, x_frac, y_frac) awaiting Yes/No
+        self.pending_action = None    # {"label", "run"} awaiting Yes/No (any effect)
         self._stopped = False         # universal Stop: discard in-flight results
         self._order_gen = 0           # bumps per new order; stale results discarded
         self._force_confirm = False   # social flows: final Send is ALWAYS confirmed
@@ -1296,7 +1296,7 @@ class MyClickyHybrid:
         text = self.question.get().strip()
         if not text:
             return
-        if self.busy or self.task_running or self.pending_click is not None:
+        if self.busy or self.task_running or self.pending_action is not None:
             # A new order SUPERSEDES the current one (typed barge-in):
             # cancel it, then run what the user just asked.
             self.stop_all()
@@ -1316,13 +1316,18 @@ class MyClickyHybrid:
                 self._do_launch(target)
             elif known:
                 self.question.delete(0, "end")
-                try:
-                    os.startfile(known)
-                    self.set_answer("📂 Opened {}".format(known))
-                    self.status.configure(text="Opened: {}".format(known))
-                except Exception as error:
-                    self.set_answer("I found '{}' but couldn't open it:\n\n{}".format(known, error))
-                    self.status.configure(text="Open failed.")
+
+                def do_open(path=known):
+                    try:
+                        os.startfile(path)
+                        self.set_answer("📂 Opened {}".format(path))
+                        self.status.configure(text="Opened: {}".format(path))
+                    except Exception as error:
+                        self.set_answer("I found '{}' but couldn't open it:\n\n{}".format(path, error))
+                        self.status.configure(text="Open failed.")
+
+                # Opening a file can run things: always ask (shows the path).
+                self._perform_action("open " + Path(known).name, do_open, high_impact=True)
             else:
                 override = "open " + target if verb == "open" else target
                 self.point_at("click", target_override=override)
@@ -1429,7 +1434,7 @@ class MyClickyHybrid:
         except Exception:
             return
         while not self._barge_stop:
-            busy = self.busy or self.task_running or self.pending_click is not None
+            busy = self.busy or self.task_running or self.pending_action is not None
             if not busy or self.recording or self.speaking:
                 time.sleep(0.3)
                 continue
@@ -1438,7 +1443,7 @@ class MyClickyHybrid:
             silence_blocks = 0
             try:
                 with sd.InputStream(samplerate=16000, channels=1, dtype="float32") as stream:
-                    while (self.busy or self.task_running or self.pending_click is not None):
+                    while (self.busy or self.task_running or self.pending_action is not None):
                         if self._barge_stop or self.recording or self.speaking:
                             break
                         data, _overflow = stream.read(400)   # 25 ms
@@ -1761,41 +1766,58 @@ class MyClickyHybrid:
             return
 
         if action in ("type", "key"):
-            try:
-                import pyautogui
+            import pyautogui
 
-                pyautogui.FAILSAFE = True
-                if action == "type":
-                    pyautogui.typewrite(arg, interval=0.03)
-                    self.set_answer("⌨ Step {}/{}: typed {!r}".format(n, self.task_total, arg))
-                else:
-                    keys = []
-                    for k in arg.lower().split("+"):
-                        k = k.strip().replace("return", "enter").replace("escape", "esc")
-                        if k:
-                            keys.append(k)
-                    if len(keys) > 1:
-                        pyautogui.hotkey(*keys)
-                    elif keys:
-                        pyautogui.press(keys[0])
+            pyautogui.FAILSAFE = True
+            if action == "type":
+                def do_type(text=arg):
+                    pyautogui.typewrite(text, interval=0.03)
+                    self.set_answer("⌨ Step {}/{}: typed {!r}".format(n, self.task_total, text))
+
+                label, high = "type {!r}".format(arg[:40]), False
+            else:
+                keys = []
+                for k in arg.lower().split("+"):
+                    k = k.strip().replace("return", "enter").replace("escape", "esc")
+                    if k:
+                        keys.append(k)
+
+                def do_key(ks=tuple(keys)):
+                    if len(ks) > 1:
+                        pyautogui.hotkey(*ks)
+                    elif ks:
+                        pyautogui.press(ks[0])
                     self.set_answer("⌨ Step {}/{}: pressed {}".format(n, self.task_total, arg))
-            except Exception as error:
-                self._abort_task("Task aborted at step {} ({} {}):\n\n{}".format(n, action, arg, error))
-                return
-            self.root.after(500, self._run_next_task_step)
+
+                # Enter/Delete can submit or destroy things: always ask.
+                label = "press {}".format(arg)
+                high = any(k in ("enter", "delete", "backspace", "space") for k in keys) \
+                    or self._is_high_impact(arg)
+
+            def run_and_continue(fn=(do_type if action == "type" else do_key)):
+                fn()
+                self.root.after(500, self._run_next_task_step)
+
+            self._perform_action(label, run_and_continue, high_impact=high)
             return
 
         if action in ("close", "focus"):
-            try:
-                if action == "close":
-                    result = _close_app_or_window(arg)
-                else:
+            if action == "close":
+                # Closing can lose unsaved work: always ask.
+                def do_close(target=arg):
+                    result = _close_app_or_window(target)
+                    self.set_answer("Step {}/{}: close {}".format(n, self.task_total, result))
+                    self.root.after(800, self._run_next_task_step)
+
+                self._perform_action("close " + arg, do_close, high_impact=True)
+            else:
+                try:   # focusing is harmless: no gate
                     result = _focus_app_or_window(arg)
-            except Exception as error:
-                self._abort_task("Task aborted at step {} ({} {}):\n\n{}".format(n, action, arg, error))
-                return
-            self.set_answer("Step {}/{}: {} {}".format(n, self.task_total, action, result))
-            self.root.after(800, self._run_next_task_step)
+                except Exception as error:
+                    self._abort_task("Task aborted at step {} ({} {}):\n\n{}".format(n, action, arg, error))
+                    return
+                self.set_answer("Step {}/{}: focus {}".format(n, self.task_total, result))
+                self.root.after(800, self._run_next_task_step)
             return
 
         if action == "search":
@@ -1830,14 +1852,13 @@ class MyClickyHybrid:
 
         if action == "open":
             known = _find_known_path(arg)
-            if known:   # known folder/file: open directly, no screenshot needed
-                try:
-                    os.startfile(known)
-                except Exception as error:
-                    self._abort_task("Task aborted at step {} (open {}):\n\n{}".format(n, arg, error))
-                    return
-                self.set_answer("📂 Step {}/{}: opened {}".format(n, self.task_total, known))
-                self.root.after(1200, self._run_next_task_step)
+            if known:   # known folder/file: no screenshot needed, but ask first
+                def do_open(path=known):
+                    os.startfile(path)
+                    self.set_answer("📂 Step {}/{}: opened {}".format(n, self.task_total, path))
+                    self.root.after(1200, self._run_next_task_step)
+
+                self._perform_action("open " + Path(known).name, do_open, high_impact=True)
                 return
 
         if action == "send":
@@ -1859,7 +1880,7 @@ class MyClickyHybrid:
         self.task_running = False
         self._voice_task = False
         self._force_confirm = False
-        self.pending_click = None
+        self.pending_action = None
         self.pending_target = None
         self._hide_marker()
         self._set_confirm_enabled(False)
@@ -2063,63 +2084,127 @@ class MyClickyHybrid:
         if not enabled:
             self.confirm_label.configure(text="🖱 Click confirmation: —")
 
-    def _answer_click_confirm(self, yes):
-        """Phase 3 safety gate, answered with the in-window Yes/No buttons."""
-        if self.pending_click is None or self._stopped:
+    # ---- Slice A5: ONE approval path for every effect -------------------------
+    # Every action that can change the system (click, type, key, close,
+    # open-file, send) goes through _perform_action. The policy decides
+    # whether it runs immediately or waits for an explicit Yes:
+    #   * Confirm-clicks ON  -> clicks always ask
+    #   * high-impact effect -> ALWAYS asks, even in auto-click mode
+    #     (send/delete/pay/post/close/open-file/Enter key/forced)
+    _HIGH_IMPACT_WORDS = (
+        "send", "delete", "remove", "uninstall", "pay", "buy", "purchase",
+        "post", "publish", "share", "submit", "checkout", "order", "confirm",
+        "erase", "overwrite", "close",
+    )
+
+    @classmethod
+    def _is_high_impact(cls, *texts):
+        blob = " ".join(t or "" for t in texts).lower()
+        return any(word in blob for word in cls._HIGH_IMPACT_WORDS)
+
+    def _needs_approval(self, label, high_impact=False, is_click=False):
+        """The single policy decision. Auto mode is NOT a safety boundary."""
+        if self._force_confirm or high_impact:
+            return True
+        if is_click and self.confirm_var.get():
+            return True
+        return False
+
+    def _perform_action(self, label, run_fn, point=None, high_impact=False):
+        """Gate any effect: show what will happen, then run or ask Yes/No."""
+        needs = self._needs_approval(label, high_impact, is_click=point is not None)
+        self.pending_action = {"label": label, "run": run_fn}
+        if point is not None:
+            self._show_marker(point[0], point[1], label, duration_ms=30000 if needs else 2500)
+        if not needs:   # auto path: let the marker flash briefly first
+            self.root.after(700 if point is not None else 0,
+                            lambda: self._answer_click_confirm(True))
             return
-        label, x_frac, y_frac = self.pending_click
-        self.pending_click = None
-        self._force_confirm = False   # one-shot: only guarded that click
+        self.confirm_label.configure(
+            text="🖱 {}?".format((label[:26] + "…") if len(label) > 27 else label))
+        self._set_confirm_enabled(True)
+        self.set_answer(
+            "🎯 Action: '{}'\nCheck it (red circle if there is one), then "
+            "YES below (or Space) to run it, NO to cancel.".format(label))
+        self.status.configure(text="Waiting for your confirmation...")
+        try:
+            self.confirm_yes_btn.focus_force()
+        except Exception:
+            pass
+        # Approval expires: a stale Yes must never fire a later action.
+        self.root.after(30000, self._expire_approval, self.pending_action)
+
+    def _expire_approval(self, action):
+        if self.pending_action is not action:
+            return   # already answered or replaced
+        self.pending_action = None
+        self._force_confirm = False
+        self._hide_marker()
+        self._set_confirm_enabled(False)
+        self.status.configure(text="⏰ Approval expired (30s) — nothing was done.")
+        if self.task_running:
+            self._abort_task("⏰ Approval expired (30s) — task aborted, nothing else will run.")
+
+    def _answer_click_confirm(self, yes):
+        """Answer the in-window Yes/No gate for whatever action is pending."""
+        action = self.pending_action
+        self.pending_action = None
+        self._force_confirm = False   # one-shot
+        if action is None or self._stopped:
+            return
+        self._hide_marker()
+        self._set_confirm_enabled(False)
+        if not yes:
+            if self.task_running:
+                self._abort_task("❌ You said No — task aborted, nothing (else) was done.")
+            else:
+                self.set_answer("Cancelled — I did nothing.")
+                self.status.configure(text="Action cancelled by you.")
+            return
+        try:
+            action["run"]()
+        except Exception as error:
+            self.set_answer("The action failed:\n\n{}".format(error))
+            self.status.configure(text="Action failed.")
+            if self.task_running:
+                msg = self.answer.get("1.0", "end")
+                self._abort_task(msg + "\n\nTask aborted.")
+
+    def _execute_click(self, label, x_frac, y_frac):
+        """The click effect itself (called via _perform_action once approved)."""
         # "open ..." targets (folders/apps) need a double-click. Decide from
         # the TYPED action only — a model label mentioning "open" must not
         # silently turn a single click into a double click.
         wants_open = (self.pending_target or "").strip().lower().startswith("open")
         self.pending_target = None
-        self._hide_marker()
-        self._set_confirm_enabled(False)
-        if not yes:
-            if self.task_running:
-                self._abort_task("❌ You said No — task aborted, nothing (else) was clicked.")
-            else:
-                self.set_answer("Cancelled — I did not click anything.")
-                self.status.configure(text="Click cancelled by you.")
-            return
         w, h = self.screen_size or (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
         # Edge points: stay strictly inside the screen (right/bottom edge
         # would otherwise land on the taskbar or off-screen).
         px = max(0, min(int(x_frac * w), w - 1))
         py = max(0, min(int(y_frac * h), h - 1))
-        try:
-            import pyautogui
+        import pyautogui
 
-            pyautogui.FAILSAFE = True        # mouse to top-left corner = abort
-            # Step 6 verifier: did the screen actually change? One retry if not.
-            region = (max(0, px - 200), max(0, py - 200), min(w, px + 200), min(h, py + 200))
-            before_img, _ = screenshot_image(max_width=None)
-            # NEVER auto-retry a write (a retried click can duplicate a send,
-            # delete or payment). One attempt; if nothing changed we say the
-            # outcome is unknown and let the human inspect.
-            if wants_open:
-                pyautogui.doubleClick(px, py)
-            else:
-                pyautogui.click(px, py)
-            time.sleep(0.8)
-            after_img, _ = screenshot_image(max_width=None)
-            verified = self._region_changed(before_img, after_img, region)
-            verb = "Double-clicked" if wants_open else "Clicked"
-            check = ("✅ verified (screen changed)" if verified else
-                     "⚠️ outcome UNKNOWN: no visible change. Check the screen "
-                     "yourself — I did NOT retry.")
-            self.set_answer("🖱 {} '{}' at ({}, {}) {}\n".format(verb, label, px, py, check))
-            self.status.configure(text="{}: {} {}".format(verb, label, "✓" if verified else "⚠"))
-            if self.task_running:
-                self.root.after(700, self._run_next_task_step)
-        except Exception as error:
-            self.set_answer("I found it but could not click:\n\n{}".format(error))
-            self.status.configure(text="Click failed.")
-            if self.task_running:
-                msg = self.answer.get("1.0", "end")
-                self._abort_task(msg + "\n\nTask aborted.")
+        pyautogui.FAILSAFE = True        # mouse to top-left corner = abort
+        region = (max(0, px - 200), max(0, py - 200), min(w, px + 200), min(h, py + 200))
+        before_img, _ = screenshot_image(max_width=None)
+        # NEVER auto-retry a write (a retried click can duplicate a send,
+        # delete or payment). One attempt; if nothing changed we say the
+        # outcome is unknown and let the human inspect.
+        if wants_open:
+            pyautogui.doubleClick(px, py)
+        else:
+            pyautogui.click(px, py)
+        time.sleep(0.8)
+        after_img, _ = screenshot_image(max_width=None)
+        verified = self._region_changed(before_img, after_img, region)
+        verb = "Double-clicked" if wants_open else "Clicked"
+        check = ("✅ verified (screen changed)" if verified else
+                 "⚠️ outcome UNKNOWN: no visible change. Check the screen "
+                 "yourself — I did NOT retry.")
+        self.set_answer("🖱 {} '{}' at ({}, {}) {}\n".format(verb, label, px, py, check))
+        self.status.configure(text="{}: {} {}".format(verb, label, "✓" if verified else "⚠"))
+        if self.task_running:
+            self.root.after(700, self._run_next_task_step)
 
     @staticmethod
     def _region_changed(before_img, after_img, region, threshold=0.002):
@@ -2247,33 +2332,12 @@ class MyClickyHybrid:
                     (x_frac, y_frac, label), gen = value
                     if gen != self._order_gen:
                         continue   # superseded by a newer order: discard
-                    self.pending_click = (label, x_frac, y_frac)
-                    if self.confirm_var.get() or self._force_confirm:
-                        # Confirmation ON: marker + in-window Yes/No gate.
-                        self._show_marker(x_frac, y_frac, label, duration_ms=30000)
-                        self.confirm_label.configure(
-                            text="🖱 Click '{}' here? (x={:.0%}, y={:.0%})".format(label, x_frac, y_frac)
-                        )
-                        self._set_confirm_enabled(True)
-                        self.set_answer(
-                            "🎯 Found '{}' — check the red circle!\n"
-                            "Click YES below (or press Space — the Yes button has focus) "
-                            "to click it, or NO if the circle is wrong.".format(label)
-                        )
-                        self.status.configure(text="Waiting for your click confirmation...")
-                        try:
-                            self.confirm_yes_btn.focus_force()
-                        except Exception:
-                            pass
-                    else:
-                        # Confirmation OFF (user's toggle): marker flash, then click.
-                        self._show_marker(x_frac, y_frac, label, duration_ms=2500)
-                        self.set_answer(
-                            "⚡ Auto-click mode (confirmation OFF): clicking '{}'...\n"
-                            "(x={:.0%}, y={:.0%})".format(label, x_frac, y_frac)
-                        )
-                        self.status.configure(text="Auto-clicking (confirmation off)...")
-                        self.root.after(700, lambda: self._answer_click_confirm(True))
+                    self._perform_action(
+                        label,
+                        lambda lbl=label, xf=x_frac, yf=y_frac: self._execute_click(lbl, xf, yf),
+                        point=(x_frac, y_frac),
+                        high_impact=self._is_high_impact(label, self.pending_target or ""),
+                    )
                 elif kind == "point":
                     (x_frac, y_frac, label), gen = value
                     if gen != self._order_gen:

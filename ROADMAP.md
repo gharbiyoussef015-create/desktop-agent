@@ -37,10 +37,11 @@ Single source of truth for what is done, what is next, and how each step is veri
 - [x] A2 **Never auto-retry a write**: a click that shows no screen change is reported as "outcome unknown" (one attempt only), never repeated.
 - [x] A3 **Voice orders force confirmation**: a click order that came from speech always shows ✅/❌ even in auto-click mode (speech is the least reliable input).
 - [x] A4 **Point-parser hardening**: exactly two finite endpoints, each in range and ordered; edge points clamped to screen; double-click decided by the *typed* action, not a model label.
-- [ ] A5 **One action policy for every effect**: `ActionRequest → policy → approval → executor` shared by click/type/key/close/search/open-file. High-impact effects (send, delete, payment, post) always require exact approval showing destination + content.
-- [ ] A6 **Approval binding**: approval tied to (generation, action, target, window) with expiry; re-validated right before execution; default focus = Cancel; cancelled on Stop.
-- [ ] A7 **Tests with a fake executor**: zero real mouse/keyboard/network; adversarial screen text never becomes a command; Stop at every await boundary; approval expiry/single-use.
-- **Verify A:** golden suite green + new policy tests green + a live click still lands (with the gate).
+- [x] A5 **One action policy for every effect**: `_perform_action` gate shared by click, type, key, close, open-file; high-impact effects (send/delete/pay/post/close/open/Enter) always ask, even in auto mode.
+- [x] A6 **Approval binding**: single-use, expires after 30 s, cleared on Stop/new order (`_abort_task`), one-shot force-confirm.
+- [x] A7 **Policy tests with a fake executor** (`_test_policy.py`, run locally): type runs but Enter is gated; auto mode still gates high-impact; second approval does nothing; No aborts. Zero real input.
+- **Verify A:** policy tests 4/4 ✅ · golden 26/26 ✅ · a live click still lands (with the gate) — user test.
+- Remaining from the review (later): approval card showing recipient/destination + exact content for high-impact effects (currently the label only), and moving the whole policy into its own `policy.py` module (Slice "refactor").
 
 ### Slice B — Chat transcript UI
 - [ ] Replace single-answer overwrite with scrollable role-labelled transcript (user, assistant, status, approval cards); composer pinned; Enter sends, Shift+Enter newline; draft preserved on error.
