@@ -161,6 +161,33 @@ def _():
         pass
 
 
+@check("coords: box with 3 endpoints rejected")
+def _():
+    try:
+        mc._parse_point_answer('{"x": [100, 200, 300], "y": 250}', "t")
+        raise AssertionError("3-endpoint box was accepted")
+    except mc.FriendlyError:
+        pass
+
+
+@check("coords: unordered box rejected")
+def _():
+    try:
+        mc._parse_point_answer('{"x": [734, 352], "y": 250}', "t")
+        raise AssertionError("unordered box was accepted")
+    except mc.FriendlyError:
+        pass
+
+
+@check("coords: box endpoint out of range rejected")
+def _():
+    try:
+        mc._parse_point_answer('{"x": [352, 1200], "y": 250}', "t")
+        raise AssertionError("out-of-range box endpoint was accepted")
+    except mc.FriendlyError:
+        pass
+
+
 @check("coords: garbage rejected with friendly error")
 def _():
     try:

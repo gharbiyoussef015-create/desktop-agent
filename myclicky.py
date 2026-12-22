@@ -274,12 +274,16 @@ def _parse_point_answer(answer, target):
         if isinstance(value, bool) or value is None:
             raise ValueError("boolean/empty coordinate")
         if isinstance(value, (list, tuple)):
-            if not value or any(isinstance(v, bool) or v is None for v in value):
+            # A box must be exactly [min, max]: two endpoints, ordered,
+            # finite and each in range (Step A4 hardening).
+            if len(value) != 2 or any(isinstance(v, bool) or v is None for v in value):
                 raise ValueError("invalid box coordinate")
-            nums = [float(v) for v in value]
-            if not all(math.isfinite(n) for n in nums):
+            lo, hi = float(value[0]), float(value[1])
+            if not (math.isfinite(lo) and math.isfinite(hi)):
                 raise ValueError("non-finite coordinate")
-            return sum(nums) / len(nums)
+            if not (0.0 <= lo <= 1000.0 and 0.0 <= hi <= 1000.0) or lo > hi:
+                raise ValueError("box endpoints out of range or unordered")
+            return (lo + hi) / 2
         num = float(value)
         if not math.isfinite(num):
             raise ValueError("non-finite coordinate")
@@ -1059,6 +1063,7 @@ class MyClickyHybrid:
         self._stopped = False         # universal Stop: discard in-flight results
         self._order_gen = 0           # bumps per new order; stale results discarded
         self._force_confirm = False   # social flows: final Send is ALWAYS confirmed
+        self._force_confirm_next = False  # next click order must confirm (voice)
         self.recording = False        # Phase 7: mic recording in progress
         self.rec_stream = None
         self.rec_frames = []
@@ -1373,6 +1378,7 @@ class MyClickyHybrid:
             self.status.configure(text="Mic libraries missing: {}".format(error))
             return
         self._stopped = False          # a new order un-cancels
+        self._rec_gen = self._order_gen  # transcript is tagged with this order
         self.rec_frames = []
         try:
             def callback(indata, frames, time_info, status):
@@ -1407,7 +1413,7 @@ class MyClickyHybrid:
         audio = np.concatenate([f.reshape(-1) for f in frames]).astype(np.float32)
         seconds = len(audio) / 16000
         self.status.configure(text="🎙 Transcribing {:.1f}s locally...".format(seconds))
-        threading.Thread(target=self._transcribe_worker, args=(audio,), daemon=True).start()
+        threading.Thread(target=self._transcribe_worker, args=(audio, getattr(self, "_rec_gen", self._order_gen)), daemon=True).start()
 
     # ---- Phase 9: barge-in (interrupt by voice while busy) ---------------------
     def _barge_loop(self):
@@ -1507,18 +1513,22 @@ class MyClickyHybrid:
                 except Exception:
                     pass
 
-    def _transcribe_worker(self, audio):
-        """Runs in a thread: loads Whisper once, transcribes, reports via queue."""
+    def _transcribe_worker(self, audio, gen=0):
+        """Runs in a thread: loads Whisper once, transcribes, reports via queue.
+
+        The transcript is tagged with the order generation it was recorded
+        under, so a Stop (which bumps the generation) discards it.
+        """
         try:
             if float(np.abs(audio).max()) < 0.01:
                 # near-silent: Whisper hallucinates phrases on silence
-                self.events.put(("voice_text", ""))
+                self.events.put(("voice_text", ("", gen)))
                 return
             text = self._whisper_text(audio)
         except Exception as error:
             self.events.put(("voice_error", str(error)))
             return
-        self.events.put(("voice_text", text))
+        self.events.put(("voice_text", (text, gen)))
 
     def _do_close_or_focus(self, kind, target):
         self.question.delete(0, "end")
@@ -1682,6 +1692,10 @@ class MyClickyHybrid:
         self._begin_task(steps)
 
     def _begin_task(self, steps):
+        # A task started from a spoken order keeps the confirmation gate on
+        # every click step, even in auto-click mode.
+        self._voice_task = bool(self._force_confirm_next)
+        self._force_confirm_next = False
         self.task_steps = list(steps)
         self.task_total = len(steps)
         self.task_running = True
@@ -1728,6 +1742,7 @@ class MyClickyHybrid:
             return
         if not self.task_steps:
             self.task_running = False
+            self._voice_task = False
             self.busy = False
             self._set_buttons(True)
             self.set_answer("✅ Task complete — all {} step(s) done.".format(self.task_total))
@@ -1735,6 +1750,8 @@ class MyClickyHybrid:
             return
 
         action, arg = self.task_steps.pop(0)
+        if getattr(self, "_voice_task", False) and action in ("click", "open", "send"):
+            self._force_confirm = True   # spoken-task clicks always confirmed
         n = self.task_total - len(self.task_steps)
         self.status.configure(text="Task step {}/{}: {} {}".format(n, self.task_total, action, arg))
 
@@ -1840,6 +1857,8 @@ class MyClickyHybrid:
     def _abort_task(self, message):
         self.task_steps = []
         self.task_running = False
+        self._voice_task = False
+        self._force_confirm = False
         self.pending_click = None
         self.pending_target = None
         self._hide_marker()
@@ -1854,6 +1873,10 @@ class MyClickyHybrid:
         """Universal Stop: cancels tasks, in-flight locates, pending clicks
         and voice recording alike."""
         self._stopped = True
+        # Invalidate EVERY continuation: delayed callbacks, worker results,
+        # voice transcripts and errors from the old order all carry this
+        # generation and are discarded once it changes.
+        self._order_gen += 1
         if self.speaking:                  # silence an answer being spoken
             try:
                 import winsound
@@ -1883,6 +1906,10 @@ class MyClickyHybrid:
         if self.busy:
             return
         self._stopped = False           # a new order un-cancels
+        if mode == "click" and self._force_confirm_next:
+            # voice-originated click order: always gate it
+            self._force_confirm = True
+            self._force_confirm_next = False
         target = (target_override or self.question.get()).strip()
         if not target:
             self.status.configure(
@@ -2043,8 +2070,10 @@ class MyClickyHybrid:
         label, x_frac, y_frac = self.pending_click
         self.pending_click = None
         self._force_confirm = False   # one-shot: only guarded that click
-        # "open ..." targets (folders/apps) need a double-click, others single.
-        wants_open = "open" in "{} {}".format(label, self.pending_target or "").lower()
+        # "open ..." targets (folders/apps) need a double-click. Decide from
+        # the TYPED action only — a model label mentioning "open" must not
+        # silently turn a single click into a double click.
+        wants_open = (self.pending_target or "").strip().lower().startswith("open")
         self.pending_target = None
         self._hide_marker()
         self._set_confirm_enabled(False)
@@ -2056,7 +2085,10 @@ class MyClickyHybrid:
                 self.status.configure(text="Click cancelled by you.")
             return
         w, h = self.screen_size or (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
-        px, py = int(x_frac * w), int(y_frac * h)
+        # Edge points: stay strictly inside the screen (right/bottom edge
+        # would otherwise land on the taskbar or off-screen).
+        px = max(0, min(int(x_frac * w), w - 1))
+        py = max(0, min(int(y_frac * h), h - 1))
         try:
             import pyautogui
 
@@ -2064,20 +2096,20 @@ class MyClickyHybrid:
             # Step 6 verifier: did the screen actually change? One retry if not.
             region = (max(0, px - 200), max(0, py - 200), min(w, px + 200), min(h, py + 200))
             before_img, _ = screenshot_image(max_width=None)
-            verified = False
-            for _attempt in (1, 2):
-                if wants_open:
-                    pyautogui.doubleClick(px, py)
-                else:
-                    pyautogui.click(px, py)
-                time.sleep(0.8)
-                after_img, _ = screenshot_image(max_width=None)
-                if self._region_changed(before_img, after_img, region):
-                    verified = True
-                    break
-                before_img = after_img
+            # NEVER auto-retry a write (a retried click can duplicate a send,
+            # delete or payment). One attempt; if nothing changed we say the
+            # outcome is unknown and let the human inspect.
+            if wants_open:
+                pyautogui.doubleClick(px, py)
+            else:
+                pyautogui.click(px, py)
+            time.sleep(0.8)
+            after_img, _ = screenshot_image(max_width=None)
+            verified = self._region_changed(before_img, after_img, region)
             verb = "Double-clicked" if wants_open else "Clicked"
-            check = "✅ verified (screen changed)" if verified else "⚠️ no visible change after 2 attempts"
+            check = ("✅ verified (screen changed)" if verified else
+                     "⚠️ outcome UNKNOWN: no visible change. Check the screen "
+                     "yourself — I did NOT retry.")
             self.set_answer("🖱 {} '{}' at ({}, {}) {}\n".format(verb, label, px, py, check))
             self.status.configure(text="{}: {} {}".format(verb, label, "✓" if verified else "⚠"))
             if self.task_running:
@@ -2264,15 +2296,20 @@ class MyClickyHybrid:
                 elif kind == "voice":
                     self.toggle_voice()
                 elif kind == "voice_text":
-                    if value:
+                    text, gen = value if isinstance(value, tuple) else (value, self._order_gen)
+                    if gen != self._order_gen:
+                        continue   # recorded under a superseded order: discard
+                    if text:
                         # Feed it straight to the router (user request): a
                         # spoken order runs immediately, exactly like typing
-                        # it and pressing Enter. The click confirm gate still
-                        # protects actions.
+                        # it and pressing Enter. Spoken CLICK orders still
+                        # force the confirmation gate (speech is the least
+                        # reliable input).
                         self.question.delete(0, "end")
-                        self.question.insert(0, value)
+                        self.question.insert(0, text)
+                        self._force_confirm_next = True
                         self.status.configure(
-                            text="🎙 Heard: \u201c{}\u201d \u2014 running...".format(value)
+                            text="🎙 Heard: \u201c{}\u201d \u2014 running...".format(text)
                         )
                         self.root.after(50, self.route_command)
                     else:
