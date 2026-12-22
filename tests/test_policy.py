@@ -135,5 +135,18 @@ pump(root, 0.3)
 assert ran2 == [1], ran2
 print("8b) PASS unchanged target -> runs")
 
+# 9) Approval never steals focus, and the keyboard defaults to the SAFE No
+root.focus_force()
+pump(root, 0.2)
+app.pending_action = None
+app._perform_action("delete everything button", lambda: None, point=None, high_impact=True)
+pump(root, 0.3)
+focused = root.focus_get()
+assert focused is not app.confirm_yes_btn, "Yes button grabbed focus!"
+assert focused in (None, root, app.confirm_no_btn), focused
+print("9) PASS approval never focuses Yes (No or nothing)")
+app._answer_click_confirm(False)
+pump(root, 0.2)
+
 print("\nALL POLICY TESTS PASSED (fake executor only, zero real input)")
 root.destroy()

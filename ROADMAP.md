@@ -49,6 +49,7 @@ Single source of truth for what is done, what is next, and how each step is veri
 - [x] **Explicit `wants_open` flag** passed by callers (double-click no longer inferred from the word "open" in a target name).
 - [x] **Assert-based policy tests** (`tests/test_policy.py`, 6 checks): type runs/Enter gated · high-impact gated in auto mode · single-use approval · stale timer can't approve a newer action · No aborts · verifier error ≠ success.
 - [x] **Everything else he asked for, once and for all:** TOCTOU re-validation before acting (screen must still match the locate-time baseline; skipped only when our own window overlaps); launch/focus/search-Enter routed through the policy; voice transcript goes to the composer for review by default (`AUTO_RUN_VOICE = False`, flip to True for instant run); high-impact approval cards spell out exact content + recipient; adversarial model text test; assert-based policy suite now 9 checks (incl. TOCTOU cancel/allow and injection display-only).
+- [x] **Approval focus fix** (the guide's separate warning): approvals no longer `focus_force()` the Yes button; if our window has focus it goes to the safe **No**; Yes needs a deliberate click. Test: root focused, high-impact approval → focus is never on Yes (policy test 9).
 - **Remaining (later slices):** `policy.py` module extraction, multi-monitor DPI mapping tests, GUI fixture tests (Slice "tests").
 
 ### Slice B — Chat transcript UI ✅ DONE

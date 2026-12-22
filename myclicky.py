@@ -2366,10 +2366,15 @@ class MyClickyHybrid:
         self._append("approval", "🖱 Approval needed: {}".format(label))
         self.set_answer(
             "🎯 Action: '{}'\nCheck it (red circle if there is one), then "
-            "YES below (or Space) to run it, NO to cancel.".format(label))
+            "CLICK Yes to run it, or No to cancel. "
+            "(The keyboard defaults to No.)".format(label))
         self.status.configure(text="Waiting for your confirmation...")
+        # NEVER steal focus for an approval (a stray Space could approve an
+        # action you never meant to take). If our window already has focus,
+        # move it to the SAFE choice (No); otherwise leave the other app be.
         try:
-            self.confirm_yes_btn.focus_force()
+            if self.root.focus_get() is not None:
+                self.confirm_no_btn.focus_set()
         except Exception:
             pass
         # Approval expires: a stale Yes must never fire a later action.
