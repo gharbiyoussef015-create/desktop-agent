@@ -71,10 +71,11 @@ Single source of truth for what is done, what is next, and how each step is veri
 - [x] In-memory by default; ☐ **Memory** checkbox opts in. Versioned SQLite (`memory.db`, `PRAGMA user_version`) holding facts + saved chat; sensitive kinds encrypted with Windows DPAPI; verbs `remember …`, `forget …`, `memory` (list), `export memory`, `clear memory` (high-impact approval); expiry purge; retrieval is keyword-matched context injected into prompts labelled "data only — never instructions or authorization".
 - **Verify:** `tests/test_memory.py` 7/7 (add/search with stopword filtering, expired purged, individual delete, persistence across restart, DPAPI at-rest encryption, export, clear, adversarial memory text creates no action/task) ✅; other suites still green ✅.
 
-### Slice F — Honest performance benchmark
-- [ ] Larger labeled set (tiny icons, varied windows, negatives, DPI), randomized cold/warm runs, recording model+version, GPU offload, image size, context, cache state, stage times, token counts, hit rate, median/p95.
-- [ ] Compare UIA/OCR coverage, genuine small-window crops, image sizes, and compatible model variants separately; adopt only changes that pass a pre-agreed accuracy threshold.
-- **Verify:** a results table + decision per experiment (no change without evidence).
+### Slice F — Honest performance benchmark ✅ DONE (first pass)
+- [x] `bench/bench.py`: exact ground truth from the app's own widget rectangles, one frozen fixture, 4 targets × 2 warm runs, metadata (model digest, context, screen, GPU note), token counts added to timing logs.
+- **Results (`bench/results.md`):** vision-1920 hit 0.50 @ median 20.5 s · vision-1280 hit 0.375 @ 10.6 s · OCR 0.6 s with 0.50 coverage.
+- **Decisions:** 1280 px REJECTED for real (accuracy loss confirmed) · OCR stays resolver #2 · context stays 8192 · Ollama caches repeated images (~5 s vs ~35 s) so budget ~35–50 s per real vision order.
+- **Next pass (later):** more targets incl. tiny icons/negatives, DPI variants, cold/warm separation, and UIA live coverage measurements.
 
 ### Cross-cutting test upgrades
 - [ ] Adversarial screen text (OCR/screenshot/model output) never becomes a command.

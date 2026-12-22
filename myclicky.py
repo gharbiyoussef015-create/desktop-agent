@@ -269,6 +269,10 @@ def ask_ollama(messages, model=None, temperature=0.2):
                 if isinstance(data.get(field), (int, float)):
                     entry[field.replace("_duration", "_ms")] = round(data[field] / 1e6, 1)
             entry["wall_ms"] = round((time.perf_counter() - _call_t0) * 1000, 1)
+            # token COUNTS only (never content): lets us see image-token cost
+            for field in ("prompt_eval_count", "eval_count"):
+                if isinstance(data.get(field), int):
+                    entry[field.replace("_count", "_tokens")] = data[field]
             ctx.ollama.append(entry)
 
     answer = (data.get("message") or {}).get("content", "").strip()
