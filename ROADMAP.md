@@ -48,8 +48,8 @@ Single source of truth for what is done, what is next, and how each step is veri
 - [x] **Generation-tagged errors** + capture/point `after()` callbacks check the generation before acting.
 - [x] **Explicit `wants_open` flag** passed by callers (double-click no longer inferred from the word "open" in a target name).
 - [x] **Assert-based policy tests** (`tests/test_policy.py`, 6 checks): type runs/Enter gated · high-impact gated in auto mode · single-use approval · stale timer can't approve a newer action · No aborts · verifier error ≠ success.
-- **Deliberately declined:** voice transcript review-before-send (the user explicitly asked for auto-run; voice CLICK orders are force-confirmed instead) · a browser "search" must be classified as a side effect by keyword matching alone (inherent limit of the router; the Enter step is a policy decision).
-- Remaining (later slices): approval card showing recipient/destination + exact content for high-impact effects; `policy.py` module extraction; adversarial screen-text tests.
+- [x] **Everything else he asked for, once and for all:** TOCTOU re-validation before acting (screen must still match the locate-time baseline; skipped only when our own window overlaps); launch/focus/search-Enter routed through the policy; voice transcript goes to the composer for review by default (`AUTO_RUN_VOICE = False`, flip to True for instant run); high-impact approval cards spell out exact content + recipient; adversarial model text test; assert-based policy suite now 9 checks (incl. TOCTOU cancel/allow and injection display-only).
+- **Remaining (later slices):** `policy.py` module extraction, multi-monitor DPI mapping tests, GUI fixture tests (Slice "tests").
 
 ### Slice B — Chat transcript UI ✅ DONE
 - [x] Scrollable role-labelled transcript (user / assistant / status / approval / error, coloured tags), append-only; multiline composer (Enter sends, Shift+Enter newline); ▶ Do it packed first so it can't be squeezed out.

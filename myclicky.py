@@ -48,6 +48,9 @@ MAX_WIDTH = 1280                     # shrink screenshots -> faster answers
 KEEP_ALIVE = "30m"                   # keep model loaded between questions
 NUM_CTX = 8192                      # context window (Step 4 A/B: 4096 vs 8192)
 VOICE_MODEL = "voices/en_US-lessac-medium.onnx"   # Piper TTS voice (Step 8)
+# Voice orders: False = transcript goes to the composer for REVIEW (guide's
+# rule); True = run immediately like typing + Enter.
+AUTO_RUN_VOICE = False
 CONNECT_TIMEOUT = 5                  # waiting for Ollama to pick up
 READ_TIMEOUT = 300                   # waiting for the answer (first load is slow)
 
@@ -1646,16 +1649,21 @@ class MyClickyHybrid:
 
             pyautogui.FAILSAFE = True
             pyautogui.typewrite(url, interval=0.01)
-            pyautogui.press("enter")
         except Exception as error:
             self.set_answer("I tried to type the search but failed:\n\n{}".format(error))
             self.status.configure(text="Search typing failed.")
             if self.task_running:
                 self._abort_task("Task aborted: search typing failed.")
             return
-        self.status.configure(text="Search submitted.")
-        if from_task and self.task_running:
-            self.root.after(1800, self._run_next_task_step)
+
+        def do_enter():
+            pyautogui.press("enter")
+            self.status.configure(text="Search submitted.")
+            if from_task and self.task_running:
+                self.root.after(1800, self._run_next_task_step)
+
+        # Submitting the search is a side effect: the policy decides.
+        self._perform_action("press Enter to search", do_enter, is_effect=True)
 
     def ask_followup(self):
         if self.busy:
@@ -1847,7 +1855,7 @@ class MyClickyHybrid:
                 fn()
                 self.root.after(500, self._run_next_task_step)
 
-            self._perform_action(label, run_and_continue, high_impact=high)
+            self._perform_action(label, run_and_continue, high_impact=high, is_effect=True)
             return
 
         if action in ("close", "focus"):
@@ -1875,17 +1883,18 @@ class MyClickyHybrid:
             return
 
         if action == "launch":
-            # Phase 5: Windows opens the app by NAME — no eyes/locating needed.
-            try:
-                result = _launch_app(arg)
-            except FriendlyError as error:
-                self._abort_task("Task aborted at step {} (launch {}):\n\n{}".format(n, arg, error))
-                return
-            except Exception as error:
-                self._abort_task("Task aborted at step {} (launch {}):\n\n{}".format(n, arg, error))
-                return
-            self.set_answer("🚀 Step {}/{}: {}".format(n, self.task_total, result))
-            self.root.after(1200, self._run_next_task_step)   # give the app time to open
+            # Phase 5: Windows opens the app by NAME. Still routed through the
+            # policy (low impact -> runs immediately unless a rule says more).
+            def do_launch(name=arg):
+                try:
+                    result = _launch_app(name)
+                except Exception as error:
+                    self._abort_task("Task aborted at step {} (launch {}):\n\n{}".format(n, name, error))
+                    return
+                self._append("status", "🚀 Step {}/{}: {}".format(n, self.task_total, result))
+                self.root.after(1200, self._run_next_task_step)   # time for the app to open
+
+            self._perform_action("launch " + arg, do_launch)
             return
 
         if action == "open" and _find_app(arg):
@@ -2021,6 +2030,7 @@ class MyClickyHybrid:
             return
 
         self._show_window()
+        self._locate_img = screen_img   # baseline for TOCTOU re-validation
         target = target or self._input_text()
         self.pending_target = target
         self._input_clear()            # consumed, like a sent question
@@ -2154,18 +2164,29 @@ class MyClickyHybrid:
         blob = " ".join(t or "" for t in texts).lower()
         return any(word in blob for word in cls._HIGH_IMPACT_WORDS)
 
-    def _needs_approval(self, label, high_impact=False, is_click=False):
-        """The single policy decision. Auto mode is NOT a safety boundary."""
+    def _needs_approval(self, label, high_impact=False, is_click=False, is_effect=False):
+        """The single policy decision. Auto mode is NOT a safety boundary.
+
+        Confirm ON  -> clicks and effects (type/key/search) ask.
+        Auto mode   -> only high-impact effects ask (send/close/open/Enter...).
+        """
         if self._force_confirm or high_impact:
             return True
-        if is_click and self.confirm_var.get():
+        if self.confirm_var.get() and (is_click or is_effect):
             return True
         return False
 
-    def _perform_action(self, label, run_fn, point=None, high_impact=False):
+    def _perform_action(self, label, run_fn, point=None, high_impact=False, is_effect=False):
         """Gate any effect: show what will happen, then run or ask Yes/No."""
-        needs = self._needs_approval(label, high_impact, is_click=point is not None)
-        action = {"label": label, "run": run_fn}
+        needs = self._needs_approval(label, high_impact,
+                                    is_click=point is not None, is_effect=is_effect)
+        region = None
+        if point is not None:
+            w, h = self.screen_size or (self.root.winfo_screenwidth(),
+                                        self.root.winfo_screenheight())
+            px, py = int(point[0] * w), int(point[1] * h)
+            region = (max(0, px - 200), max(0, py - 200), min(w, px + 200), min(h, py + 200))
+        action = {"label": label, "run": run_fn, "region": region}
         self.pending_action = action
         if point is not None:
             self._show_marker(point[0], point[1], label, duration_ms=30000 if needs else 2500)
@@ -2175,6 +2196,11 @@ class MyClickyHybrid:
             self.root.after(700 if point is not None else 0,
                             lambda act=action: self._answer_action(act, True))
             return
+        # High-impact approvals spell out exactly WHAT and TO WHOM.
+        if high_impact and getattr(self, "_flow_context", None):
+            flow_name, flow_text = self._flow_context
+            self._flow_context = None
+            label = "{} — send {!r} to {}".format(label, flow_text, flow_name)
         self.confirm_label.configure(
             text="🖱 {}?".format((label[:26] + "…") if len(label) > 27 else label))
         self._set_confirm_enabled(True)
@@ -2220,6 +2246,18 @@ class MyClickyHybrid:
                 self.set_answer("Cancelled — I did nothing.")
                 self.status.configure(text="Action cancelled by you.")
             return
+        # TOCTOU re-validation: the screen must still look like it did when
+        # we located the target. Skipped when our own window overlaps the
+        # region (its text changes constantly) to avoid false cancels.
+        ok, why = self._revalidate_region(action)
+        if not ok:
+            msg = "⚠️ Cancelled right before acting: {}. Re-run the order.".format(why)
+            self._append("approval", msg)
+            self.status.configure(text="Cancelled: target changed.")
+            if self.task_running:
+                self._abort_task(msg + "\n\nTask aborted.")
+            return
+
         try:
             action["run"]()
         except Exception as error:
@@ -2228,6 +2266,32 @@ class MyClickyHybrid:
             if self.task_running:
                 msg = self.answer.get("1.0", "end")
                 self._abort_task(msg + "\n\nTask aborted.")
+
+    def _revalidate_region(self, action):
+        """(ok, reason): has the screen around the target changed since locate?"""
+        region = action.get("region")
+        base = getattr(self, "_locate_img", None)
+        if not region or base is None:
+            return True, ""
+        try:
+            wx, wy = self.root.winfo_rootx(), self.root.winfo_rooty()
+            ww, wh = wx + self.root.winfo_width(), wy + self.root.winfo_height()
+        except Exception:
+            wx = wy = ww = wh = 0
+        overlaps_self = not (region[2] < wx or region[0] > ww or
+                            region[3] < wy or region[1] > wh)
+        if overlaps_self:
+            return True, ""   # can't judge fairly under our own changing text
+        try:
+            now_img, _ = screenshot_image(max_width=None)
+        except Exception:
+            return False, "could not re-check the screen"
+        changed = self._region_changed(base, now_img, region, threshold=0.05)
+        if changed is False:
+            return True, ""
+        if changed is True:
+            return False, "the screen around that spot changed since I located it"
+        return False, "the screen re-check failed"
 
     def _execute_click(self, label, x_frac, y_frac):
         """The click effect itself (called via _perform_action once approved)."""
@@ -2440,18 +2504,21 @@ class MyClickyHybrid:
                     if gen != self._order_gen:
                         continue   # recorded under a superseded order: discard
                     if text:
-                        # Feed it straight to the router (user request): a
-                        # spoken order runs immediately, exactly like typing
-                        # it and pressing Enter. Spoken CLICK orders still
-                        # force the confirmation gate (speech is the least
-                        # reliable input).
                         self._input_clear()
                         self._input_set(text)
-                        self._force_confirm_next = True
-                        self.status.configure(
-                            text="🎙 Heard: \u201c{}\u201d \u2014 running...".format(text)
-                        )
-                        self.root.after(50, self.route_command)
+                        if AUTO_RUN_VOICE:
+                            # Spoken orders run like typing + Enter, but click
+                            # orders still force the confirmation gate.
+                            self._force_confirm_next = True
+                            self.status.configure(
+                                text="🎙 Heard: \u201c{}\u201d \u2014 running...".format(text)
+                            )
+                            self.root.after(50, self.route_command)
+                        else:
+                            # Guide's rule: review the transcript before sending.
+                            self.status.configure(
+                                text="🎙 Heard: \u201c{}\u201d \u2014 review it and press Enter.".format(text)
+                            )
                     else:
                         self.status.configure(text="🎙 Didn't catch that \u2014 try again." )
                 elif kind == "voice_error":
