@@ -40,8 +40,16 @@ Single source of truth for what is done, what is next, and how each step is veri
 - [x] A5 **One action policy for every effect**: `_perform_action` gate shared by click, type, key, close, open-file; high-impact effects (send/delete/pay/post/close/open/Enter) always ask, even in auto mode.
 - [x] A6 **Approval binding**: single-use, expires after 30 s, cleared on Stop/new order (`_abort_task`), one-shot force-confirm.
 - [x] A7 **Policy tests with a fake executor** (`_test_policy.py`, run locally): type runs but Enter is gated; auto mode still gates high-impact; second approval does nothing; No aborts. Zero real input.
-- **Verify A:** policy tests 4/4 ✅ · golden 26/26 ✅ · a live click still lands (with the gate) — user test.
-- Remaining from the review (later): approval card showing recipient/destination + exact content for high-impact effects (currently the label only), and moving the whole policy into its own `policy.py` module (Slice "refactor").
+- **Verify A:** golden 26/26 ✅ · a live click still lands (with the gate) — user test.
+
+### Slice A2 — fixes from HeyClicky's re-review (A1–A7 "partially fixed")
+- [x] **Stale auto-confirm callback** (his most urgent find, verified real): delayed Yes bound to its exact action object; a superseded action is cancelled, never retargeted at a newer approval.
+- [x] **Verifier honesty**: screenshot comparison errors now return None → reported as UNKNOWN, never success; an UNKNOWN click outcome stops the task instead of marching on.
+- [x] **Generation-tagged errors** + capture/point `after()` callbacks check the generation before acting.
+- [x] **Explicit `wants_open` flag** passed by callers (double-click no longer inferred from the word "open" in a target name).
+- [x] **Assert-based policy tests** (`tests/test_policy.py`, 6 checks): type runs/Enter gated · high-impact gated in auto mode · single-use approval · stale timer can't approve a newer action · No aborts · verifier error ≠ success.
+- **Deliberately declined:** voice transcript review-before-send (the user explicitly asked for auto-run; voice CLICK orders are force-confirmed instead) · a browser "search" must be classified as a side effect by keyword matching alone (inherent limit of the router; the Enter step is a policy decision).
+- Remaining (later slices): approval card showing recipient/destination + exact content for high-impact effects; `policy.py` module extraction; adversarial screen-text tests.
 
 ### Slice B — Chat transcript UI ✅ DONE
 - [x] Scrollable role-labelled transcript (user / assistant / status / approval / error, coloured tags), append-only; multiline composer (Enter sends, Shift+Enter newline); ▶ Do it packed first so it can't be squeezed out.

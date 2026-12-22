@@ -1371,7 +1371,7 @@ class MyClickyHybrid:
                 self._perform_action("open " + Path(known).name, do_open, high_impact=True)
             else:
                 override = "open " + target if verb == "open" else target
-                self.point_at("click", target_override=override)
+                self.point_at("click", target_override=override, wants_open=(verb == "open"))
         elif kind == "flow":
             _flow, name, app_name, message_text = arg
             if not message_text:
@@ -1922,7 +1922,7 @@ class MyClickyHybrid:
         mode = "point" if action == "point" else "click"
         target = "open " + arg if action == "open" else arg
         self.busy = False   # point_at() refuses to run while busy
-        self.point_at(mode, target_override=target)
+        self.point_at(mode, target_override=target, wants_open=(action == "open"))
 
     def _abort_task(self, message):
         self.task_steps = []
@@ -1966,7 +1966,7 @@ class MyClickyHybrid:
         self._abort_task("⏹ Stopped. Nothing else will run.")
 
     # ---- Phase 2: point at something on screen --------------------------------
-    def point_at(self, mode="point", target_override=None):
+    def point_at(self, mode="point", target_override=None, wants_open=False):
         """Type a target in the box, press Point/Click: locate it on screen.
 
         mode="point": draw a marker. mode="click": marker + ask me to confirm,
@@ -1981,6 +1981,7 @@ class MyClickyHybrid:
             self._force_confirm = True
             self._force_confirm_next = False
         target = (target_override or self._input_text()).strip()
+        self._pending_wants_open = wants_open   # explicit, never guessed from words
         if not target:
             self.status.configure(
                 text="Type what to point at in the box first, e.g. 'the blue Capture button'."
@@ -1992,11 +1993,13 @@ class MyClickyHybrid:
         self.status.configure(text="Locating: {}".format(target))
         self.root.update_idletasks()
         self.root.withdraw()                       # hide so we don't photograph ourselves
-        # Pass target/mode explicitly (no shared state): a superseding order
-        # must never change what the older, in-flight step is looking for.
-        self.root.after(300, self._point_now, mode, target)
+        # Pass target/mode/gen explicitly (no shared state): a superseding
+        # order must never change what the older, in-flight step is doing.
+        self.root.after(300, self._point_now, mode, target, self._order_gen)
 
-    def _point_now(self, mode="point", target=None):
+    def _point_now(self, mode="point", target=None, gen=None):
+        if gen is not None and gen != self._order_gen:
+            return   # superseded before it even started
         _cap_t0 = time.perf_counter()
         _cap_ctx = _Timing() if TIMING_ENABLED else None
         try:
@@ -2106,10 +2109,10 @@ class MyClickyHybrid:
                     pass
             outcome = "ok"
         except FriendlyError as error:
-            self.events.put(("error", str(error)))
+            self.events.put(("error", (str(error), gen)))
             return
         except Exception as error:
-            self.events.put(("error", "Something unexpected went wrong:\n\n{}".format(error)))
+            self.events.put(("error", ("Something unexpected went wrong:\n\n{}".format(error), gen)))
             return
         finally:
             if ctx:
@@ -2162,12 +2165,15 @@ class MyClickyHybrid:
     def _perform_action(self, label, run_fn, point=None, high_impact=False):
         """Gate any effect: show what will happen, then run or ask Yes/No."""
         needs = self._needs_approval(label, high_impact, is_click=point is not None)
-        self.pending_action = {"label": label, "run": run_fn}
+        action = {"label": label, "run": run_fn}
+        self.pending_action = action
         if point is not None:
             self._show_marker(point[0], point[1], label, duration_ms=30000 if needs else 2500)
         if not needs:   # auto path: let the marker flash briefly first
+            # Bound to THIS action object: if a newer approval replaces it
+            # before the timer fires, the stale timer does nothing (A6).
             self.root.after(700 if point is not None else 0,
-                            lambda: self._answer_click_confirm(True))
+                            lambda act=action: self._answer_action(act, True))
             return
         self.confirm_label.configure(
             text="🖱 {}?".format((label[:26] + "…") if len(label) > 27 else label))
@@ -2196,12 +2202,15 @@ class MyClickyHybrid:
             self._abort_task("⏰ Approval expired (30s) — task aborted, nothing else will run.")
 
     def _answer_click_confirm(self, yes):
-        """Answer the in-window Yes/No gate for whatever action is pending."""
-        action = self.pending_action
+        """In-window Yes/No buttons: answer whatever action is pending."""
+        self._answer_action(self.pending_action, yes)
+
+    def _answer_action(self, action, yes):
+        """Execute/cancel ONE specific action; stale callbacks are ignored."""
+        if action is None or action is not self.pending_action or self._stopped:
+            return   # stale timer / already replaced / stopped
         self.pending_action = None
         self._force_confirm = False   # one-shot
-        if action is None or self._stopped:
-            return
         self._hide_marker()
         self._set_confirm_enabled(False)
         if not yes:
@@ -2222,10 +2231,11 @@ class MyClickyHybrid:
 
     def _execute_click(self, label, x_frac, y_frac):
         """The click effect itself (called via _perform_action once approved)."""
-        # "open ..." targets (folders/apps) need a double-click. Decide from
-        # the TYPED action only — a model label mentioning "open" must not
-        # silently turn a single click into a double click.
-        wants_open = (self.pending_target or "").strip().lower().startswith("open")
+        # Double-click only when the typed ORDER was an open (explicit flag
+        # set by the caller) — a target that merely contains the word
+        # "open" stays a single click.
+        wants_open = getattr(self, "_pending_wants_open", False)
+        self._pending_wants_open = False
         self.pending_target = None
         w, h = self.screen_size or (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
         # Edge points: stay strictly inside the screen (right/bottom edge
@@ -2248,17 +2258,30 @@ class MyClickyHybrid:
         after_img, _ = screenshot_image(max_width=None)
         verified = self._region_changed(before_img, after_img, region)
         verb = "Double-clicked" if wants_open else "Clicked"
-        check = ("✅ verified (screen changed)" if verified else
-                 "⚠️ outcome UNKNOWN: no visible change. Check the screen "
-                 "yourself — I did NOT retry.")
-        self.set_answer("🖱 {} '{}' at ({}, {}) {}\n".format(verb, label, px, py, check))
-        self.status.configure(text="{}: {} {}".format(verb, label, "✓" if verified else "⚠"))
-        if self.task_running:
-            self.root.after(700, self._run_next_task_step)
+        if verified is True:
+            check = "✅ verified (screen changed)"
+        else:
+            check = ("⚠️ outcome UNKNOWN: {} Check the screen yourself "
+                     "— I did NOT retry.".format(
+                         "no visible change." if verified is False
+                         else "could not compare screenshots."))
+        self._append("status", "🖱 {} '{}' at ({}, {}) {}".format(verb, label, px, py, check))
+        self.status.configure(text="{}: {} {}".format(verb, label, "✓" if verified is True else "⚠"))
+        if verified is True:
+            if self.task_running:
+                self.root.after(700, self._run_next_task_step)
+        elif self.task_running:
+            # Unknown outcome: STOP instead of marching on (the next step
+            # could act on a screen that never changed as expected).
+            self._abort_task(check + "\n\nTask stopped so you can inspect.")
 
     @staticmethod
     def _region_changed(before_img, after_img, region, threshold=0.002):
-        """True if >0.2% of pixels in the region visibly changed."""
+        """True/False if pixels changed; None when we could not tell.
+
+        None (error) must never be treated as success: the caller reports an
+        UNKNOWN outcome instead of claiming the click worked.
+        """
         try:
             b = before_img.crop(region).convert("L")
             a = after_img.crop(region).convert("L")
@@ -2266,7 +2289,7 @@ class MyClickyHybrid:
             changed = sum(hist[16:])           # ignore tiny anti-aliasing noise
             return changed / max(1, sum(hist)) > threshold
         except Exception:
-            return True                        # when unsure, don't block the action
+            return None
 
     def _show_marker(self, x_frac, y_frac, label, duration_ms=5000):
         """Draw a red target circle (+label) fullscreen for a few seconds."""
@@ -2341,10 +2364,10 @@ class MyClickyHybrid:
         try:
             answer = ask_ollama(messages)
         except FriendlyError as error:
-            self.events.put(("error", str(error)))
+            self.events.put(("error", (str(error), gen)))
             return
         except Exception as error:
-            self.events.put(("error", "Something unexpected went wrong:\n\n{}".format(error)))
+            self.events.put(("error", ("Something unexpected went wrong:\n\n{}".format(error), gen)))
             return
         self.events.put(("answer", (answer, gen)))
 
@@ -2373,10 +2396,13 @@ class MyClickyHybrid:
                     if self.speak_var.get():
                         self.speak(answer_text)
                 elif kind == "error":
+                    msg, gen = value if isinstance(value, tuple) else (value, self._order_gen)
+                    if gen != self._order_gen:
+                        continue   # error from a superseded order: discard
                     if self.history and self.history[-1]["role"] == "user":
                         self.history.pop()
                     self.has_screenshot = any("images" in m for m in self.history)
-                    self._append("error", value)
+                    self._append("error", msg)
                     self.status.configure(text="Could not get an answer.")
                 elif kind == "point_click":
                     (x_frac, y_frac, label), gen = value
