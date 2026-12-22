@@ -30,3 +30,6 @@ comparison_*
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Third-party review PDFs kept locally only
+Local_Windows_Assistant_Prototype.pdf
