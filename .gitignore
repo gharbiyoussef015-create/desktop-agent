@@ -7,6 +7,12 @@ __pycache__/
 
 timing.log
 
+# Packaging artifacts (rebuild with PyInstaller + Inno Setup)
+build/
+dist/
+Output/
+*.spec
+
 # Piper voices (download with: python -m piper.download_voices en_US-lessac-medium)
 voices/
 

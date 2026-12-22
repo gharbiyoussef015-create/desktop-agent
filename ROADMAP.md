@@ -62,10 +62,10 @@ Single source of truth for what is done, what is next, and how each step is veri
 - **Verify:** `tests/test_notch.py` 8/8 with a fake controller (view toggles, Escape, Stop wiring, draft/transcript/scroll preserved, pending indicator with zero approval calls, withdraw/restore keeps view, framed fallback) ✅; visually checked live (pill, panel, Esc) ✅.
 - **Still to check manually:** 100/125/150% scaling legibility, taskbar offsets, mixed-DPI and negative-origin secondary monitors (secondary placement deliberately deferred).
 
-### Slice D — Packaging
-- [ ] PyInstaller `--onedir --windowed` on Python 3.12; collect winsdk/pywinauto/audio/Whisper native bits; assets resolved relative to the bundle; writable state in `%LOCALAPPDATA%\MyClicky`.
-- [ ] Inno Setup per-user installer; optional unchecked "Start at sign-in"; reversible in Settings; no admin, no silent model downloads.
-- **Verify:** clean user account: capture, hotkey, mic, TTS, Ollama detection, uninstall.
+### Slice D — Packaging ✅ DONE
+- [x] PyInstaller `--onedir --windowed` on Python 3.12 with hidden imports for the lazy-loaded modules (winsdk OCR, piper, faster_whisper, sounddevice, soundfile, pywinauto, comtypes, piper data); assets resolved via `_app_dir()` (bundle-aware) and writable state via `_state_dir()` → `%LOCALAPPDATA%\MyClicky` when frozen.
+- [x] Inno Setup per-user installer (`installer.iss`, `PrivilegesRequired=lowest`); autostart task unchecked by default, removed on uninstall; no admin, no silent model downloads (Ollama + model remain explicit prerequisites).
+- **Verify:** built exe launches and shows the notch ✅; full order flow inside the exe (typed order → approval gate → opened folder) ✅; silent install → exe + bundled voices + uninstaller present, installed app runs ✅; silent uninstall → directory gone, no startup leftovers ✅. Still manual: a truly clean Windows user account, mic/TTS inside the installed build, and 100/125/150% scaling.
 
 ### Slice E — Opt-in memory
 - [ ] In-memory by default. Opt-ins for saved chat and curated memories (paths, people, routines) in versioned SQLite (+DPAPI for sensitive fields); inspect/edit/delete/clear/export; expiry; memory is never treated as authorization.

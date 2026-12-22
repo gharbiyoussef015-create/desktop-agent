@@ -33,6 +33,7 @@ from ctypes import wintypes
 from urllib.parse import quote_plus
 from pathlib import Path
 
+
 import mss
 import mss.tools
 import numpy as np
@@ -47,7 +48,26 @@ OLLAMA_URL = "http://localhost:11434/api/chat"
 MAX_WIDTH = 1280                     # shrink screenshots -> faster answers
 KEEP_ALIVE = "30m"                   # keep model loaded between questions
 NUM_CTX = 8192                      # context window (Step 4 A/B: 4096 vs 8192)
-VOICE_MODEL = "voices/en_US-lessac-medium.onnx"   # Piper TTS voice (Step 8)
+def _app_dir():
+    """Folder holding our bundled assets (works frozen by PyInstaller too)."""
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+    return Path(__file__).resolve().parent
+
+
+def _state_dir():
+    """Where we may write (logs): %LOCALAPPDATA%\\MyClicky when frozen."""
+    if getattr(sys, "frozen", False):
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "MyClicky"
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            return Path.cwd()
+        return base
+    return Path.cwd()
+
+
+VOICE_MODEL = str(_app_dir() / "voices" / "en_US-lessac-medium.onnx")  # Piper TTS (Step 8)
 # Voice orders: False = transcript goes to the composer for REVIEW (guide's
 # rule); True = run immediately like typing + Enter.
 AUTO_RUN_VOICE = False
@@ -178,7 +198,7 @@ class _Timing:
             rec["ollama"] = self.ollama
         line = json.dumps(rec)
         try:
-            with open("timing.log", "a", encoding="utf-8") as fh:
+            with open(_state_dir() / "timing.log", "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
         except Exception:
             print(line)
