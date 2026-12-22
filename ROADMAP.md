@@ -81,7 +81,8 @@ Single source of truth for what is done, what is next, and how each step is veri
 - [x] **Seam 1 — `commands.py`**: pure command layer moved out (FriendlyError, classifier, step parser, point validation). `myclicky.py` imports and re-exports the names, so every caller and test is untouched. All four suites green afterwards.
 - [x] **Seam 2 — `resolvers.py`**: UIA, OCR (+ refine) and the grid-annotation helpers moved out (vision prompt helpers stay until the adapter seam). All four suites green.
 - [x] **Seam 3 — `policy.py`**: approval decision table + high-impact word list moved out as pure functions (`needs_approval`, `is_high_impact`); the app delegates. Decision table added to the golden suite (27 checks). Execution stays in the controller until the adapter seam.
-- [ ] Seam 4 — `ui.py` (notch shell, transcript, composer) and `adapters.py` (Ollama, capture, input, voice)
+- [x] **Seam 4a+4b — `theme.py` + `ui.py`**: colours/font/transparency constants in `theme.py`; the notch shell, views, transcript, composer, approval widgets and marker overlay moved into a `NotchUI` mixin (17 methods, 448 lines) that `MyClickyHybrid` inherits. All suites green.
+- [ ] Seam 4c — `adapters.py` (Ollama client, screen capture, mouse/keyboard, voice engines)
 - Rule: one seam per commit, all suites green after each.
 
 ### Cross-cutting test upgrades
