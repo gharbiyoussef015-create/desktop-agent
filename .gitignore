@@ -6,6 +6,9 @@ __pycache__/
 *.py[cod]
 
 timing.log
+memory.db
+memory.db-*
+memory_export.json
 
 # Packaging artifacts (rebuild with PyInstaller + Inno Setup)
 build/

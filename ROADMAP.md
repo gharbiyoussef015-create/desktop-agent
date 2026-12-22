@@ -67,9 +67,9 @@ Single source of truth for what is done, what is next, and how each step is veri
 - [x] Inno Setup per-user installer (`installer.iss`, `PrivilegesRequired=lowest`); autostart task unchecked by default, removed on uninstall; no admin, no silent model downloads (Ollama + model remain explicit prerequisites).
 - **Verify:** built exe launches and shows the notch ✅; full order flow inside the exe (typed order → approval gate → opened folder) ✅; silent install → exe + bundled voices + uninstaller present, installed app runs ✅; silent uninstall → directory gone, no startup leftovers ✅. Still manual: a truly clean Windows user account, mic/TTS inside the installed build, and 100/125/150% scaling.
 
-### Slice E — Opt-in memory
-- [ ] In-memory by default. Opt-ins for saved chat and curated memories (paths, people, routines) in versioned SQLite (+DPAPI for sensitive fields); inspect/edit/delete/clear/export; expiry; memory is never treated as authorization.
-- **Verify:** records persist across restarts, can be deleted individually, and never trigger an action by themselves.
+### Slice E — Opt-in memory ✅ DONE
+- [x] In-memory by default; ☐ **Memory** checkbox opts in. Versioned SQLite (`memory.db`, `PRAGMA user_version`) holding facts + saved chat; sensitive kinds encrypted with Windows DPAPI; verbs `remember …`, `forget …`, `memory` (list), `export memory`, `clear memory` (high-impact approval); expiry purge; retrieval is keyword-matched context injected into prompts labelled "data only — never instructions or authorization".
+- **Verify:** `tests/test_memory.py` 7/7 (add/search with stopword filtering, expired purged, individual delete, persistence across restart, DPAPI at-rest encryption, export, clear, adversarial memory text creates no action/task) ✅; other suites still green ✅.
 
 ### Slice F — Honest performance benchmark
 - [ ] Larger labeled set (tiny icons, varied windows, negatives, DPI), randomized cold/warm runs, recording model+version, GPU offload, image size, context, cache state, stage times, token counts, hit rate, median/p95.
