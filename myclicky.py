@@ -1095,7 +1095,7 @@ class MyClickyHybrid:
         # Bottom-right, but with extra head-room: on this laptop DPI scaling
         # makes the real window taller than the requested 400px, and the
         # question box must stay above the taskbar.
-        width, height = 460, 480
+        width, height = 460, 520
         x = max(0, self.root.winfo_screenwidth() - width - 25)
         y = max(0, self.root.winfo_screenheight() - height - 330)
         self.root.geometry("{}x{}+{}+{}".format(width, height, x, y))
@@ -1160,11 +1160,24 @@ class MyClickyHybrid:
         )
         self.confirm_no_btn.pack(side="right", padx=(0, 6))
 
+        # Slice B: a scrollable role-labelled TRANSCRIPT (append-only) instead
+        # of one answer that gets overwritten.
         self.answer = tk.Text(
             body, wrap="word", bg=PANEL, fg=FG, bd=0, padx=12, pady=10,
-            insertbackground=FG, font=(FONT, 10), spacing1=2, spacing3=4,
+            insertbackground=FG, font=(FONT, 10), spacing1=2, spacing3=6,
             highlightthickness=0, height=6,
         )
+        for tag, color, weight in (
+            ("user", ACCENT, "bold"),
+            ("assistant", FG, "normal"),
+            ("status", MUTED, "normal"),
+            ("approval", "#ffb020", "bold"),
+            ("error", "#ff6b6b", "normal"),
+        ):
+            self.answer.tag_configure(
+                tag, foreground=color, font=(FONT, 10, weight),
+                lmargin1=2, lmargin2=2,
+            )
         scrollbar = tk.Scrollbar(body, command=self.answer.yview)
         self.answer.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
@@ -1187,13 +1200,16 @@ class MyClickyHybrid:
         ask_row = tk.Frame(self.root, bg=BG)
         ask_row.pack(fill="x", padx=14, pady=(10, 0))
 
-        self.question = tk.Entry(
+        # Multiline composer: Enter sends, Shift+Enter inserts a newline.
+        self.question = tk.Text(
             ask_row, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", bd=0,
-            font=(FONT, 10), highlightthickness=0,
+            font=(FONT, 10), highlightthickness=0, height=2, wrap="word",
+            padx=8, pady=6,
         )
-        self.question.pack(side="left", fill="x", expand=True, ipady=7, padx=(0, 8))
-        self.question.bind("<Return>", lambda event: self.route_command())
+        self.question.bind("<Return>", self._on_enter)
 
+        # Pack the button BEFORE the (expandable) composer so it always keeps
+        # its space (learned the hard way with the confirm row too).
         self.ask_btn = tk.Button(
             ask_row, text="▶ Do it", command=self.route_command,
             bg=PANEL, fg=FG, activebackground="#3a3d43", activeforeground=FG,
@@ -1201,6 +1217,7 @@ class MyClickyHybrid:
             padx=12, pady=6, cursor="hand2", font=(FONT, 10),
         )
         self.ask_btn.pack(side="right")
+        self.question.pack(side="left", fill="both", expand=True, padx=(0, 8))
 
         footer = tk.Frame(self.root, bg=BG)
         footer.pack(fill="x", padx=14, pady=(10, 12))
@@ -1225,12 +1242,35 @@ class MyClickyHybrid:
         self.stop_btn.pack(side="right", padx=(0, 6))
 
     # ---- helpers --------------------------------------------------------------
-    def set_answer(self, text):
+    def _append(self, role, text):
+        """Append one entry to the transcript (never overwrites old ones)."""
+        if not text:
+            return
         self.answer.configure(state="normal")
-        self.answer.delete("1.0", "end")
-        self.answer.insert("1.0", text)
+        prefix = {"user": "▸ You: ", "approval": "", "error": ""}.get(role, "")
+        self.answer.insert("end", prefix + text.rstrip() + "\n", role)
         self.answer.configure(state="disabled")
-        self.answer.see("1.0")
+        self.answer.see("end")
+
+    def set_answer(self, text):
+        """Operational messages go into the transcript as status entries."""
+        self._append("status", text)
+
+    def _input_text(self):
+        return self.question.get("1.0", "end-1c").strip()
+
+    def _input_set(self, text):
+        self.question.delete("1.0", "end")
+        self.question.insert("1.0", text)
+
+    def _input_clear(self):
+        self.question.delete("1.0", "end")
+
+    def _on_enter(self, event):
+        if event.state & 0x0001:      # Shift held: default inserts a newline
+            return None
+        self.route_command()
+        return "break"               # plain Enter sends
 
     def _set_buttons(self, enabled):
         # ▶ Do it stays available even while busy: pressing it with a new
@@ -1270,8 +1310,8 @@ class MyClickyHybrid:
             return
 
         self._show_window()
-        question = self.question.get().strip() or DEFAULT_QUESTION
-        self.question.delete(0, "end")
+        question = self._input_text() or DEFAULT_QUESTION
+        self._input_clear()
         self.history = [
             {"role": "system", "content": self._system_prompt()},
             {"role": "user", "content": question, "images": [image_b64]},
@@ -1293,9 +1333,10 @@ class MyClickyHybrid:
         things separated by ';'    -> multi-step Task runner
         anything else              -> ask about the screen (follow-up)
         """
-        text = self.question.get().strip()
+        text = self._input_text()
         if not text:
             return
+        self._append("user", text)     # the transcript keeps every order
         if self.busy or self.task_running or self.pending_action is not None:
             # A new order SUPERSEDES the current one (typed barge-in):
             # cancel it, then run what the user just asked.
@@ -1315,7 +1356,7 @@ class MyClickyHybrid:
             if _find_app(target):
                 self._do_launch(target)
             elif known:
-                self.question.delete(0, "end")
+                self._input_clear()
 
                 def do_open(path=known):
                     try:
@@ -1355,7 +1396,7 @@ class MyClickyHybrid:
             self.capture()
 
     def _do_launch(self, target):
-        self.question.delete(0, "end")
+        self._input_clear()
         if not target:
             self.status.configure(text="Type an app name after 'launch', e.g. 'launch Brave'.")
             return
@@ -1536,7 +1577,7 @@ class MyClickyHybrid:
         self.events.put(("voice_text", (text, gen)))
 
     def _do_close_or_focus(self, kind, target):
-        self.question.delete(0, "end")
+        self._input_clear()
         if not target:
             self.status.configure(text="Type an app/window name after '{}'.".format(kind))
             return
@@ -1620,7 +1661,7 @@ class MyClickyHybrid:
         if self.busy:
             return
         self._stopped = False          # a new order un-cancels
-        question = self.question.get().strip()
+        question = self._input_text()
         if not question:
             return
         if not self.has_screenshot:
@@ -1628,11 +1669,19 @@ class MyClickyHybrid:
             # typed question, capture the screen, and ask about it).
             self.capture()
             return
-        self.question.delete(0, "end")
+        self._input_clear()
         if self.history and self.history[0]["role"] == "system":
             self.history[0]["content"] = self._system_prompt()
+        self._trim_history()
         self.history.append({"role": "user", "content": question})
         self._start_request("Thinking...")
+
+    def _trim_history(self, keep=10):
+        """Cap the MODEL context independently of the visible transcript."""
+        if len(self.history) <= keep:
+            return
+        head = self.history[:2]      # system prompt + first user msg (has the image)
+        self.history = head + self.history[-(keep - 2):]
 
     # ---- Phase 4: multi-step tasks ---------------------------------------------
     def _parse_task(self, text):
@@ -1681,7 +1730,7 @@ class MyClickyHybrid:
     def start_task(self):
         if self.busy:
             return
-        text = self.question.get().strip()
+        text = self._input_text()
         if not text:
             self.status.configure(
                 text="Type a task in the box first, e.g. 'open my-clicky folder; wait 2; click the Capture button'."
@@ -1693,7 +1742,7 @@ class MyClickyHybrid:
             self.set_answer(str(error))
             self.status.configure(text="Task not started.")
             return
-        self.question.delete(0, "end")
+        self._input_clear()
         self._begin_task(steps)
 
     def _begin_task(self, steps):
@@ -1739,7 +1788,7 @@ class MyClickyHybrid:
 
     def _start_dm_flow(self, name, app, text):
         steps = self._build_dm_steps(name, app, text)
-        self.question.delete(0, "end")
+        self._input_clear()
         self._begin_task(steps)
 
     def _run_next_task_step(self):
@@ -1931,7 +1980,7 @@ class MyClickyHybrid:
             # voice-originated click order: always gate it
             self._force_confirm = True
             self._force_confirm_next = False
-        target = (target_override or self.question.get()).strip()
+        target = (target_override or self._input_text()).strip()
         if not target:
             self.status.configure(
                 text="Type what to point at in the box first, e.g. 'the blue Capture button'."
@@ -1969,9 +2018,9 @@ class MyClickyHybrid:
             return
 
         self._show_window()
-        target = target or self.question.get().strip()
+        target = target or self._input_text()
         self.pending_target = target
-        self.question.delete(0, "end")            # consumed, like a sent question
+        self._input_clear()            # consumed, like a sent question
         self.history = [
             {"role": "system", "content": self._system_prompt()},
             {"role": "user", "content": target, "images": [image_b64]},
@@ -2123,6 +2172,7 @@ class MyClickyHybrid:
         self.confirm_label.configure(
             text="🖱 {}?".format((label[:26] + "…") if len(label) > 27 else label))
         self._set_confirm_enabled(True)
+        self._append("approval", "🖱 Approval needed: {}".format(label))
         self.set_answer(
             "🎯 Action: '{}'\nCheck it (red circle if there is one), then "
             "YES below (or Space) to run it, NO to cancel.".format(label))
@@ -2318,7 +2368,7 @@ class MyClickyHybrid:
                     if gen != self._order_gen:
                         continue   # superseded by a newer order: discard
                     self.history.append({"role": "assistant", "content": answer_text})
-                    self.set_answer(answer_text)
+                    self._append("assistant", answer_text)
                     self.status.configure(text="Answer ready - ask a follow-up if you like.")
                     if self.speak_var.get():
                         self.speak(answer_text)
@@ -2326,7 +2376,7 @@ class MyClickyHybrid:
                     if self.history and self.history[-1]["role"] == "user":
                         self.history.pop()
                     self.has_screenshot = any("images" in m for m in self.history)
-                    self.set_answer(value)
+                    self._append("error", value)
                     self.status.configure(text="Could not get an answer.")
                 elif kind == "point_click":
                     (x_frac, y_frac, label), gen = value
@@ -2369,8 +2419,8 @@ class MyClickyHybrid:
                         # it and pressing Enter. Spoken CLICK orders still
                         # force the confirmation gate (speech is the least
                         # reliable input).
-                        self.question.delete(0, "end")
-                        self.question.insert(0, text)
+                        self._input_clear()
+                        self._input_set(text)
                         self._force_confirm_next = True
                         self.status.configure(
                             text="🎙 Heard: \u201c{}\u201d \u2014 running...".format(text)

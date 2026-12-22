@@ -43,10 +43,10 @@ Single source of truth for what is done, what is next, and how each step is veri
 - **Verify A:** policy tests 4/4 ✅ · golden 26/26 ✅ · a live click still lands (with the gate) — user test.
 - Remaining from the review (later): approval card showing recipient/destination + exact content for high-impact effects (currently the label only), and moving the whole policy into its own `policy.py` module (Slice "refactor").
 
-### Slice B — Chat transcript UI
-- [ ] Replace single-answer overwrite with scrollable role-labelled transcript (user, assistant, status, approval cards); composer pinned; Enter sends, Shift+Enter newline; draft preserved on error.
-- [ ] Separate display history from model context (limit model history independently).
-- **Verify:** a multi-step task shows every step's messages in order; old answers are never visually overwritten mid-task.
+### Slice B — Chat transcript UI ✅ DONE
+- [x] Scrollable role-labelled transcript (user / assistant / status / approval / error, coloured tags), append-only; multiline composer (Enter sends, Shift+Enter newline); ▶ Do it packed first so it can't be squeezed out.
+- [x] Display history separated from model context: `_trim_history` caps the model's 10 newest messages while keeping the system prompt + first screenshot message.
+- **Verify:** smoke test — entries append in order with correct tags, composer set/get/clear works, plain Enter sends ('break') while Shift+Enter allows a newline, history trimmed 20→10 with head kept and transcript untouched ✅; layout screenshot-checked at 520px height ✅.
 
 ### Slice C — Notch shell
 - [ ] Top-center collapsed pill (~200×40) ↔ expanded panel (~450×520), clamped to the monitor work area; explicit states (idle/busy/awaiting approval/stopped); Esc collapses; no hover-expand; normal framed fallback if transparency fails.
