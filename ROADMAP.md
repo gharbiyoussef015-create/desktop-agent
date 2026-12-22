@@ -56,10 +56,10 @@ Single source of truth for what is done, what is next, and how each step is veri
 - [x] Display history separated from model context: `_trim_history` caps the model's 10 newest messages while keeping the system prompt + first screenshot message.
 - **Verify:** smoke test — entries append in order with correct tags, composer set/get/clear works, plain Enter sends ('break') while Shift+Enter allows a newline, history trimmed 20→10 with head kept and transcript untouched ✅; layout screenshot-checked at 520px height ✅.
 
-### Slice C — Notch shell
-- [ ] Top-center collapsed pill (~200×40) ↔ expanded panel (~450×520), clamped to the monitor work area; explicit states (idle/busy/awaiting approval/stopped); Esc collapses; no hover-expand; normal framed fallback if transparency fails.
-- [ ] Test at 100%, 125%, 150% scaling and on a second monitor before adopting.
-- **Verify:** hotkey toggles, Esc collapses, Stop always visible, no focus stealing on notifications.
+### Slice C — Notch shell ✅ DONE (single monitor, this PC)
+- [x] Canvas shell with rounded silhouette + transparency key, two PERSISTENT views (pill 220×44 ↔ panel 450×520) toggled by pack/forget (never rebuilt); Win32 work-area top-center placement; Escape collapses; Stop in both views; pending/busy indicator in the pill; borderless focus forced on explicit expand only; framed fallback via `MYCLICKY_FRAMED=1`.
+- **Verify:** `tests/test_notch.py` 8/8 with a fake controller (view toggles, Escape, Stop wiring, draft/transcript/scroll preserved, pending indicator with zero approval calls, withdraw/restore keeps view, framed fallback) ✅; visually checked live (pill, panel, Esc) ✅.
+- **Still to check manually:** 100/125/150% scaling legibility, taskbar offsets, mixed-DPI and negative-origin secondary monitors (secondary placement deliberately deferred).
 
 ### Slice D — Packaging
 - [ ] PyInstaller `--onedir --windowed` on Python 3.12; collect winsdk/pywinauto/audio/Whisper native bits; assets resolved relative to the bundle; writable state in `%LOCALAPPDATA%\MyClicky`.

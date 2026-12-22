@@ -83,6 +83,7 @@ MUTED = "#9aa0a6"
 ACCENT = "#4f8cff"
 ACCENT_DARK = "#3a6fd8"
 FONT = "Segoe UI"
+TRANSPARENT_KEY = "#ff00fe"   # unique key colour -> transparent window corners (Slice C)
 
 # --- Windows hotkey constants (Ctrl+Alt+C, no extra pip package needed) ----
 MOD_ALT = 0x0001
@@ -1089,37 +1090,192 @@ class MyClickyHybrid:
 
     # ---- building -----------------------------------------------------------
     def _build_window(self):
-        self.root.title("My-Clicky Hybrid (Phases 1-4)")
+        self.root.title("My-Clicky")
         self.root.configure(bg=BG)
         self.root.attributes("-topmost", True)
-        self.root.minsize(380, 340)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.view = "collapsed"        # separate from busy / pending / stopped
 
-        # Bottom-right, but with extra head-room: on this laptop DPI scaling
-        # makes the real window taller than the requested 400px, and the
-        # question box must stay above the taskbar.
-        width, height = 460, 520
-        x = max(0, self.root.winfo_screenwidth() - width - 25)
-        y = max(0, self.root.winfo_screenheight() - height - 330)
-        self.root.geometry("{}x{}+{}+{}".format(width, height, x, y))
+        # Slice C: borderless rounded notch. If transparency or borderless
+        # behaviour fails (or MYCLICKY_FRAMED=1), fall back to a normal framed
+        # window with the SAME controls and state.
+        self._borderless = False
+        if os.environ.get("MYCLICKY_FRAMED", "0") == "0":
+            try:
+                self.root.overrideredirect(True)
+                self.root.attributes("-transparentcolor", TRANSPARENT_KEY)
+                self._borderless = True
+            except Exception:
+                self._borderless = False
+        if not self._borderless:
+            try:
+                self.root.overrideredirect(False)
+            except Exception:
+                pass
+        self.root.minsize(120, 30)
+        self.root.bind("<Escape>", lambda _e: self._set_view("collapsed"))
+
+    @staticmethod
+    def _win_work_area():
+        """Primary monitor work area (taskbar excluded), physical pixels."""
+
+        class RECT(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                        ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", RECT),
+                        ("rcWork", RECT), ("dwFlags", wintypes.DWORD)]
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        user32 = ctypes.windll.user32
+        hmon = user32.MonitorFromPoint(POINT(0, 0), 1)   # MONITOR_DEFAULTTOPRIMARY
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            raise OSError("GetMonitorInfoW failed")
+        return info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom
+
+    def _apply_view_geometry(self):
+        """Top-center of the primary work area; pill/panel sizes, clamped.
+
+        Same DPI context as Tk geometry (the app is system-DPI aware), so no
+        manual scaling is applied. Secondary monitors are deferred: Tk treats
+        negative offsets as edge-relative.
+        """
+        try:
+            left, top, right, bottom = self._win_work_area()
+        except Exception:
+            left, top = 0, 0
+            right, bottom = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        avail_w, avail_h = right - left, bottom - top
+        if self.view == "collapsed":
+            w, h = 220, 44
+        else:
+            w, h = 450, 520
+        w = min(w, max(160, avail_w - 24))
+        h = min(h, max(40, avail_h - 24))
+        x = left + max(8, (avail_w - w) // 2)
+        y = top + 8
+        self.root.geometry("{}x{}+{}+{}".format(w, h, x, y))
+
+    def _set_view(self, view, focus_composer=False):
+        """Switch collapsed/expanded. NEVER approves, cancels or executes."""
+        self.view = view
+        if view == "expanded":
+            self.pill.pack_forget()
+            self.panel.pack(fill="both", expand=True, padx=16, pady=16)
+            self.root.minsize(300, 240)
+            if focus_composer:   # explicit click only
+                # Borderless (overrideredirect) windows never get keyboard
+                # focus from a click alone: force ourselves to the foreground
+                # first, or typing/Escape would go to the app underneath.
+                try:
+                    hwnd = ctypes.windll.user32.GetAncestor(self.root.winfo_id(), 2)  # GA_ROOT
+                    _bring_to_front(hwnd)
+                except Exception:
+                    pass
+                try:
+                    self.question.focus_force()
+                except Exception:
+                    pass
+        else:
+            self.panel.pack_forget()
+            self.pill.pack(fill="both", expand=True, padx=16, pady=8)
+            self.root.minsize(120, 30)
+        self._apply_view_geometry()
+        self._update_indicator()
+
+    def _draw_silhouette(self, _event=None):
+        """Rounded dark silhouette behind the content (outside = key colour)."""
+        if not self._borderless:
+            return
+        c = self.shell
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 8 or h < 8:
+            return
+        c.delete("bgshape")
+        r = 14
+        c.create_rectangle(r, 0, w - r, h, fill=BG, outline="", tags="bgshape")
+        c.create_rectangle(0, r, w, h - r, fill=BG, outline="", tags="bgshape")
+        c.create_oval(0, 0, 2 * r, 2 * r, fill=BG, outline="", tags="bgshape")
+        c.create_oval(w - 2 * r, 0, w, 2 * r, fill=BG, outline="", tags="bgshape")
+        c.create_oval(0, h - 2 * r, 2 * r, h, fill=BG, outline="", tags="bgshape")
+        c.create_oval(w - 2 * r, h - 2 * r, w, h, fill=BG, outline="", tags="bgshape")
+        c.tag_lower("bgshape")
+
+    def _update_indicator(self):
+        """Pill indicator: approval (orange) > busy (blue) > idle (grey)."""
+        if not hasattr(self, "pill_indicator"):
+            return
+        if self.pending_action is not None:
+            text, color = "● approval", "#ffb020"
+        elif self.task_running or self.busy:
+            text, color = "● busy", ACCENT
+        else:
+            text, color = "●", MUTED
+        if getattr(self, "_indicator_state", None) != (text, color):
+            self._indicator_state = (text, color)
+            self.pill_indicator.configure(text=text, fg=color)
 
     def _build_widgets(self):
-        header = tk.Frame(self.root, bg=BG)
-        header.pack(fill="x", padx=14, pady=(12, 2))
+        # ---- notch shell: canvas + two PERSISTENT views (never rebuilt) ----
+        self.shell = tk.Canvas(
+            self.root,
+            bg=TRANSPARENT_KEY if self._borderless else BG,
+            highlightthickness=0, bd=0,
+        )
+        self.shell.pack(fill="both", expand=True)
+        self.shell.bind("<Configure>", self._draw_silhouette)
+
+        # collapsed pill
+        self.pill = tk.Frame(self.shell, bg=BG)
+        self.pill_label = tk.Label(self.pill, text="◉ My-Clicky", bg=BG, fg=FG,
+                                  font=(FONT, 10, "bold"), cursor="hand2")
+        self.pill_label.pack(side="left", padx=(6, 6), pady=6)
+        self.pill_indicator = tk.Label(self.pill, text="●", bg=BG, fg=MUTED,
+                                       font=(FONT, 8))
+        self.pill_indicator.pack(side="left")
+        self.pill_expand = tk.Button(
+            self.pill, text="▸", command=lambda: self._set_view("expanded", focus_composer=True),
+            bg=PANEL, fg=FG, activebackground="#3a3d43", activeforeground=FG,
+            relief="flat", bd=0, padx=8, pady=2, cursor="hand2", font=(FONT, 9),
+        )
+        self.pill_expand.pack(side="right", padx=(4, 0))
+        self.pill_stop = tk.Button(
+            self.pill, text="⏹", command=self.stop_all,
+            bg="#7a1f1f", fg="white", activebackground="#9a2a2a",
+            activeforeground="white", relief="flat", bd=0, padx=8, pady=2,
+            cursor="hand2", font=(FONT, 9, "bold"),
+        )
+        self.pill_stop.pack(side="right", padx=4)
+        for _w in (self.pill, self.pill_label, self.pill_indicator):
+            _w.bind("<Button-1>", lambda _e: self._set_view("expanded", focus_composer=True))
+
+        # expanded panel (the existing chat lives in here)
+        self.panel = tk.Frame(self.shell, bg=BG)
+
+        header = tk.Frame(self.panel, bg=BG)
+        header.pack(fill="x", padx=14, pady=(10, 2))
 
         tk.Label(header, text="My-Clicky", bg=BG, fg=FG,
                  font=(FONT, 13, "bold")).pack(side="left")
 
-        tk.Label(header, text="type + Enter ↓", bg=BG, fg=MUTED,
-                 font=(FONT, 9, "italic")).pack(side="right")
+        tk.Button(
+            header, text="▾ Collapse", command=lambda: self._set_view("collapsed"),
+            bg=PANEL, fg=MUTED, activebackground="#3a3d43", activeforeground=FG,
+            relief="flat", bd=0, padx=8, pady=2, cursor="hand2", font=(FONT, 8),
+        ).pack(side="right")
 
-        tk.Label(self.root,
-                 text="100% local  ·  Ctrl+Alt+C capture  ·  Ctrl+Alt+V voice  ·  nothing leaves this PC",
+        tk.Label(self.panel,
+                 text="100% local · Ctrl+Alt+C capture · Ctrl+Alt+V voice",
                  bg=BG, fg=MUTED, font=(FONT, 8)).pack(fill="x", padx=14, pady=(0, 4))
 
         # Confirm-clicks toggle (the detailed/short picker was removed:
         # answers are always detailed; the typed verbs route everything)
-        toggle_row = tk.Frame(self.root, bg=BG)
+        toggle_row = tk.Frame(self.panel, bg=BG)
         toggle_row.pack(fill="x", padx=14, pady=(0, 4))
         self.confirm_chk = tk.Checkbutton(
             toggle_row, text="Confirm clicks", variable=self.confirm_var,
@@ -1133,12 +1289,12 @@ class MyClickyHybrid:
             bg=BG, fg=FG, activebackground=BG, selectcolor="#2b2d31", font=(FONT, 9),
         ).pack(side="right", padx=(0, 10))
 
-        body = tk.Frame(self.root, bg=PANEL)
+        body = tk.Frame(self.panel, bg=PANEL)
         body.pack(fill="both", expand=True, padx=14)
 
         # Phase 3 safety confirmation INSIDE this window (under the answer
         # box): no popup across the screen, no mouse travel to click Yes.
-        confirm_row = tk.Frame(self.root, bg=BG)
+        confirm_row = tk.Frame(self.panel, bg=BG)
         confirm_row.pack(fill="x", padx=14, pady=(8, 0))
         self.confirm_label = tk.Label(
             confirm_row, text="🖱 Click confirmation: —", bg=BG, fg=MUTED,
@@ -1200,7 +1356,7 @@ class MyClickyHybrid:
             "search <words> · wait <seconds> · type <text> · key <ctrl+c>"
         )
 
-        ask_row = tk.Frame(self.root, bg=BG)
+        ask_row = tk.Frame(self.panel, bg=BG)
         ask_row.pack(fill="x", padx=14, pady=(10, 0))
 
         # Multiline composer: Enter sends, Shift+Enter inserts a newline.
@@ -1222,7 +1378,7 @@ class MyClickyHybrid:
         self.ask_btn.pack(side="right")
         self.question.pack(side="left", fill="both", expand=True, padx=(0, 8))
 
-        footer = tk.Frame(self.root, bg=BG)
+        footer = tk.Frame(self.panel, bg=BG)
         footer.pack(fill="x", padx=14, pady=(10, 12))
 
         self.status = tk.Label(footer, text="Ready.", bg=BG, fg=MUTED,
@@ -1243,6 +1399,9 @@ class MyClickyHybrid:
             font=(FONT, 9, "bold"),
         )
         self.stop_btn.pack(side="right", padx=(0, 6))
+
+        # start collapsed (pill) - the panel is hidden, never rebuilt
+        self._set_view("collapsed")
 
     # ---- helpers --------------------------------------------------------------
     def _append(self, role, text):
@@ -2537,6 +2696,7 @@ class MyClickyHybrid:
                 self._set_buttons(True)
         except queue.Empty:
             pass
+        self._update_indicator()
         self.root.after(100, self._poll_events)
 
     def close(self):
