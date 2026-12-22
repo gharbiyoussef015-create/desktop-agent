@@ -77,6 +77,13 @@ Single source of truth for what is done, what is next, and how each step is veri
 - **Decisions:** 1280 px REJECTED for real (accuracy loss confirmed) · OCR stays resolver #2 · context stays 8192 · Ollama caches repeated images (~5 s vs ~35 s) so budget ~35–50 s per real vision order.
 - **Next pass (later):** more targets incl. tiny icons/negatives, DPI variants, cold/warm separation, and UIA live coverage measurements.
 
+### Refactor into modules (one seam at a time, behavior unchanged)
+- [x] **Seam 1 — `commands.py`**: pure command layer moved out (FriendlyError, classifier, step parser, point validation). `myclicky.py` imports and re-exports the names, so every caller and test is untouched. All four suites green afterwards.
+- [ ] Seam 2 — `resolvers.py` (UIA / OCR / vision locate functions + coordinate mapping)
+- [ ] Seam 3 — `policy.py` (approval decision, high-impact list, action execution)
+- [ ] Seam 4 — `ui.py` (notch shell, transcript, composer) and `adapters.py` (Ollama, capture, input, voice)
+- Rule: one seam per commit, all suites green after each.
+
 ### Cross-cutting test upgrades
 - [ ] Adversarial screen text (OCR/screenshot/model output) never becomes a command.
 - [ ] Out-of-range endpoints, wrong-length arrays, NaN, edge points, misleading labels, DPI/multi-monitor mapping, verifier exceptions.
