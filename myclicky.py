@@ -2568,8 +2568,10 @@ class MyClickyHybrid:
             if not items:
                 self._append("status", "🧠 Nothing remembered yet.")
             for mem_id, _kind, key, value, created, expires in items:
-                self._append("status", "🧠 #{} {}: {}{}".format(
-                    mem_id, key, value, " (expires {})".format(expires) if expires else ""))
+                # don't print "x: x" when the key was derived from the value
+                shown = value if (not key or key in value) else "{}: {}".format(key, value)
+                self._append("status", "🧠 #{} {}{}".format(
+                    mem_id, shown, " (expires {})".format(expires) if expires else ""))
             return True
 
         m = re.match(r"^forget\s+(.+)", text, re.IGNORECASE)
