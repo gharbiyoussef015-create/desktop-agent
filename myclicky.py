@@ -50,6 +50,10 @@ from resolvers import (  # deterministic on-screen resolvers
     annotate_grid,
     make_grid_b64,
 )
+from policy import (  # approval rules (pure decision table)
+    is_high_impact,
+    needs_approval,
+)
 
 
 import mss
@@ -2196,28 +2200,15 @@ class MyClickyHybrid:
     #   * Confirm-clicks ON  -> clicks always ask
     #   * high-impact effect -> ALWAYS asks, even in auto-click mode
     #     (send/delete/pay/post/close/open-file/Enter key/forced)
-    _HIGH_IMPACT_WORDS = (
-        "send", "delete", "remove", "uninstall", "pay", "buy", "purchase",
-        "post", "publish", "share", "submit", "checkout", "order", "confirm",
-        "erase", "overwrite", "close",
-    )
-
-    @classmethod
-    def _is_high_impact(cls, *texts):
-        blob = " ".join(t or "" for t in texts).lower()
-        return any(word in blob for word in cls._HIGH_IMPACT_WORDS)
+    @staticmethod
+    def _is_high_impact(*texts):
+        return is_high_impact(*texts)
 
     def _needs_approval(self, label, high_impact=False, is_click=False, is_effect=False):
-        """The single policy decision. Auto mode is NOT a safety boundary.
-
-        Confirm ON  -> clicks and effects (type/key/search) ask.
-        Auto mode   -> only high-impact effects ask (send/close/open/Enter...).
-        """
-        if self._force_confirm or high_impact:
-            return True
-        if self.confirm_var.get() and (is_click or is_effect):
-            return True
-        return False
+        """The single policy decision (rules live in policy.py)."""
+        return needs_approval(
+            self.confirm_var.get(), force_confirm=self._force_confirm,
+            high_impact=high_impact, is_click=is_click, is_effect=is_effect)
 
     def _perform_action(self, label, run_fn, point=None, high_impact=False, is_effect=False):
         """Gate any effect: show what will happen, then run or ask Yes/No."""

@@ -197,6 +197,19 @@ def _():
         pass
 
 
+@check("policy: approval decision table")
+def _():
+    from policy import needs_approval
+    assert needs_approval(confirm_on=True, is_click=True)          # confirm + click
+    assert not needs_approval(confirm_on=False, is_click=True)     # auto click
+    assert needs_approval(confirm_on=False, high_impact=True)      # auto + risky
+    assert needs_approval(confirm_on=False, force_confirm=True)    # forced one-shot
+    assert not needs_approval(confirm_on=False, is_effect=True)    # auto typing
+    assert needs_approval(confirm_on=True, is_effect=True)         # confirm + effect
+    from policy import is_high_impact
+    assert is_high_impact("send message") and not is_high_impact("open folder")
+
+
 @check("normalize: display name -> core token")
 def _():
     assert mc._normalize_name("Visual Studio Code!") == "visualstudiocode"
