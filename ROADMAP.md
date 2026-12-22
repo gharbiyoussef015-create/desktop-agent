@@ -79,7 +79,7 @@ Single source of truth for what is done, what is next, and how each step is veri
 
 ### Refactor into modules (one seam at a time, behavior unchanged)
 - [x] **Seam 1 — `commands.py`**: pure command layer moved out (FriendlyError, classifier, step parser, point validation). `myclicky.py` imports and re-exports the names, so every caller and test is untouched. All four suites green afterwards.
-- [ ] Seam 2 — `resolvers.py` (UIA / OCR / vision locate functions + coordinate mapping)
+- [x] **Seam 2 — `resolvers.py`**: UIA, OCR (+ refine) and the grid-annotation helpers moved out (vision prompt helpers stay until the adapter seam). All four suites green.
 - [ ] Seam 3 — `policy.py` (approval decision, high-impact list, action execution)
 - [ ] Seam 4 — `ui.py` (notch shell, transcript, composer) and `adapters.py` (Ollama, capture, input, voice)
 - Rule: one seam per commit, all suites green after each.
