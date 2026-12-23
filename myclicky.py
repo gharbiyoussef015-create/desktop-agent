@@ -830,6 +830,7 @@ class MyClickyHybrid(NotchUI):
         self.pending_action = None    # {"label", "run"} awaiting Yes/No (any effect)
         self._stopped = False         # universal Stop: discard in-flight results
         self._order_gen = 0           # bumps per new order; stale results discarded
+        self._task_generation = 0    # bumps per task; old timers can't advance a new one
         self._force_confirm = False   # social flows: final Send is ALWAYS confirmed
         self._force_confirm_next = False  # next click order must confirm (voice)
         self.recording = False        # Phase 7: mic recording in progress
@@ -1242,10 +1243,11 @@ class MyClickyHybrid(NotchUI):
             pyautogui.press("enter")
             self.status.configure(text="Search submitted.")
             if from_task and self.task_running:
-                self.root.after(1800, self._run_next_task_step)
+                self._schedule_task_step(1800)
 
-        # Submitting the search is a side effect: the policy decides.
-        self._perform_action("press Enter to search", do_enter, is_effect=True)
+        # Enter always needs explicit approval, including in auto-click mode.
+        self._perform_action("press Enter to search", do_enter,
+                             high_impact=True, is_effect=True)
 
     def ask_followup(self):
         if self.busy:
@@ -1297,6 +1299,8 @@ class MyClickyHybrid(NotchUI):
         self._begin_task(steps)
 
     def _begin_task(self, steps):
+        # A new task must never inherit a delayed continuation from an old one.
+        self._task_generation = getattr(self, "_task_generation", 0) + 1
         # A task started from a spoken order keeps the confirmation gate on
         # every click step, even in auto-click mode.
         self._voice_task = bool(self._force_confirm_next)
@@ -1342,6 +1346,16 @@ class MyClickyHybrid(NotchUI):
         self._input_clear()
         self._begin_task(steps)
 
+    def _schedule_task_step(self, delay_ms):
+        """Continue only the task that scheduled this callback."""
+        generation = self._task_generation
+
+        def resume():
+            if self.task_running and generation == self._task_generation:
+                self._run_next_task_step()
+
+        self.root.after(delay_ms, resume)
+
     def _run_next_task_step(self):
         if not self.task_running:
             return
@@ -1362,7 +1376,7 @@ class MyClickyHybrid(NotchUI):
 
         if action == "wait":
             self.set_answer("⏳ Step {}/{}: waiting {}s...".format(n, self.task_total, arg))
-            self.root.after(int(arg * 1000), self._run_next_task_step)
+            self._schedule_task_step(int(arg * 1000))
             return
 
         if action in ("type", "key"):
@@ -1389,14 +1403,14 @@ class MyClickyHybrid(NotchUI):
                         pyautogui.press(ks[0])
                     self.set_answer("⌨ Step {}/{}: pressed {}".format(n, self.task_total, arg))
 
-                # Enter/Delete can submit or destroy things: always ask.
+                # Any key can trigger a destructive shortcut in the focused app
+                # (for example Del, Ctrl+W or Alt+F4), so always ask.
                 label = "press {}".format(arg)
-                high = any(k in ("enter", "delete", "backspace", "space") for k in keys) \
-                    or self._is_high_impact(arg)
+                high = True
 
             def run_and_continue(fn=(do_type if action == "type" else do_key)):
                 fn()
-                self.root.after(500, self._run_next_task_step)
+                self._schedule_task_step(500)
 
             self._perform_action(label, run_and_continue, high_impact=high, is_effect=True)
             return
@@ -1407,7 +1421,7 @@ class MyClickyHybrid(NotchUI):
                 def do_close(target=arg):
                     result = _close_app_or_window(target)
                     self.set_answer("Step {}/{}: close {}".format(n, self.task_total, result))
-                    self.root.after(800, self._run_next_task_step)
+                    self._schedule_task_step(800)
 
                 self._perform_action("close " + arg, do_close, high_impact=True)
             else:
@@ -1417,7 +1431,7 @@ class MyClickyHybrid(NotchUI):
                     self._abort_task("Task aborted at step {} ({} {}):\n\n{}".format(n, action, arg, error))
                     return
                 self.set_answer("Step {}/{}: focus {}".format(n, self.task_total, result))
-                self.root.after(800, self._run_next_task_step)
+                self._schedule_task_step(800)
             return
 
         if action == "search":
@@ -1435,7 +1449,7 @@ class MyClickyHybrid(NotchUI):
                     self._abort_task("Task aborted at step {} (launch {}):\n\n{}".format(n, name, error))
                     return
                 self._append("status", "🚀 Step {}/{}: {}".format(n, self.task_total, result))
-                self.root.after(1200, self._run_next_task_step)   # time for the app to open
+                self._schedule_task_step(1200)   # time for the app to open
 
             self._perform_action("launch " + arg, do_launch)
             return
@@ -1448,7 +1462,7 @@ class MyClickyHybrid(NotchUI):
                 self._abort_task("Task aborted at step {} (open {}):\n\n{}".format(n, arg, error))
                 return
             self.set_answer("🚀 Step {}/{}: {}".format(n, self.task_total, result))
-            self.root.after(1200, self._run_next_task_step)
+            self._schedule_task_step(1200)
             return
 
         if action == "open":
@@ -1457,7 +1471,7 @@ class MyClickyHybrid(NotchUI):
                 def do_open(path=known):
                     os.startfile(path)
                     self.set_answer("📂 Step {}/{}: opened {}".format(n, self.task_total, path))
-                    self.root.after(1200, self._run_next_task_step)
+                    self._schedule_task_step(1200)
 
                 self._perform_action("open " + Path(known).name, do_open, high_impact=True)
                 return
@@ -1764,7 +1778,8 @@ class MyClickyHybrid(NotchUI):
             self.status.configure(text="✅ Confirmation ON — I'll ask before every click.")
         else:
             self.status.configure(
-                text="⚡ AUTO-CLICK ON — no confirmation! Mouse to top-left corner = emergency abort."
+                text="⚡ AUTO-CLICK ON — ordinary clicks run automatically; keyboard actions and "
+                     "recognized risky actions still ask. Mouse to top-left = emergency abort."
             )
 
     @staticmethod
@@ -1788,6 +1803,8 @@ class MyClickyHybrid(NotchUI):
             px, py = int(point[0] * w), int(point[1] * h)
             region = (max(0, px - 200), max(0, py - 200), min(w, px + 200), min(h, py + 200))
         action = {"label": label, "run": run_fn, "region": region}
+        if needs:
+            action["expires_at"] = time.monotonic() + 30
         self.pending_action = action
         if point is not None:
             self._show_marker(point[0], point[1], label, duration_ms=30000 if needs else 2500)
@@ -1841,6 +1858,10 @@ class MyClickyHybrid(NotchUI):
         """Execute/cancel ONE specific action; stale callbacks are ignored."""
         if action is None or action is not self.pending_action or self._stopped:
             return   # stale timer / already replaced / stopped
+        deadline = action.get("expires_at")
+        if deadline is not None and time.monotonic() >= deadline:
+            self._expire_approval(action)
+            return
         self.pending_action = None
         self._force_confirm = False   # one-shot
         self._hide_marker()
@@ -1939,7 +1960,7 @@ class MyClickyHybrid(NotchUI):
         self.status.configure(text="{}: {} {}".format(verb, label, "✓" if verified is True else "⚠"))
         if verified is True:
             if self.task_running:
-                self.root.after(700, self._run_next_task_step)
+                self._schedule_task_step(700)
         elif self.task_running:
             # Unknown outcome: STOP instead of marching on (the next step
             # could act on a screen that never changed as expected).
@@ -2043,7 +2064,7 @@ class MyClickyHybrid(NotchUI):
                     if self.task_running:
                         # wait for the 5s marker to disappear before the next
                         # step screenshots (it would photograph the marker!)
-                        self.root.after(5600, self._run_next_task_step)
+                        self._schedule_task_step(5600)
                 elif kind == "voice_stop":
                     heard = (value or "")[:60]
                     self.stop_all()

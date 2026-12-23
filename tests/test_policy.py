@@ -148,5 +148,78 @@ print("9) PASS approval never focuses Yes (No or nothing)")
 app._answer_click_confirm(False)
 pump(root, 0.2)
 
+# 10) Search Enter must ask even when auto-click mode is enabled.
+calls.clear()
+app.confirm_var.set(False)
+app._finish_search("https://example.invalid/search?q=test", gen=app._order_gen)
+pump(root, 0.2)
+assert app.pending_action is not None, "search Enter was not gated!"
+assert ("press", "enter") not in calls, calls
+app._answer_click_confirm(True)
+pump(root, 0.2)
+assert calls.count(("press", "enter")) == 1, calls
+app._answer_click_confirm(True)
+assert calls.count(("press", "enter")) == 1, calls
+print("10) PASS search Enter gated in auto mode and approval single-use")
+
+# Refusing search submission must not press Enter.
+calls.clear()
+app._finish_search("https://example.invalid/search?q=test", gen=app._order_gen)
+app._answer_click_confirm(False)
+pump(root, 0.2)
+assert ("press", "enter") not in calls, calls
+print("10b) PASS refusing search approval never presses Enter")
+
+# 11) A stopped task's delayed callback cannot advance a newer task.
+calls.clear()
+app._begin_task([("wait", 0.25), ("type", "old")])
+app._abort_task(None)
+app._begin_task([("wait", 1.0), ("type", "new")])
+pump(root, 0.45)
+assert calls == [], "old timer advanced the new task: {}".format(calls)
+assert app.task_steps == [("type", "new")], app.task_steps
+pump(root, 0.8)
+assert calls == [("typewrite", "new")], calls
+pump(root, 0.6)
+assert not app.task_running
+print("11) PASS stopped task timer cannot advance a newer task")
+
+# 12) Context-dependent keyboard shortcuts always ask, even in auto mode.
+for keys, expected in [
+    ("del", ("press", "del")),
+    ("ctrl+w", ("hotkey", ("ctrl", "w"))),
+    ("alt+f4", ("hotkey", ("alt", "f4"))),
+    ("enter", ("press", "enter")),
+    ("x", ("press", "x")),
+]:
+    calls.clear()
+    app._begin_task([("key", keys)])
+    pump(root, 0.1)
+    assert app.pending_action is not None, "{} was not gated".format(keys)
+    assert not calls, "{} ran without approval".format(keys)
+    app._answer_click_confirm(True)
+    assert calls == [expected], calls
+    app._abort_task(None)  # invalidate this task's delayed continuation
+print("12) PASS keyboard actions always require approval in auto mode")
+
+# 13) A late Yes is rejected even if Tk has not run the expiry timer yet.
+ran_expired = []
+app._perform_action("delete item", lambda: ran_expired.append(1), high_impact=True)
+expired_action = app.pending_action
+expired_action["expires_at"] = time.monotonic() - 1
+app._answer_click_confirm(True)
+assert not ran_expired, "expired approval ran before its timer fired"
+assert app.pending_action is None
+assert "expired" in app.status.cget("text").lower()
+print("13) PASS expired approval rejected even before expiry timer runs")
+
+# 14) Auto-click status should not imply all approvals are disabled.
+app.confirm_var.set(False)
+app._on_confirm_toggle()
+status = app.status.cget("text").lower()
+assert "keyboard" in status and "still ask" in status, status
+assert "no confirmation" not in status, status
+print("14) PASS auto-click status describes remaining approvals")
+
 print("\nALL POLICY TESTS PASSED (fake executor only, zero real input)")
 root.destroy()

@@ -86,6 +86,13 @@ Single source of truth for what is done, what is next, and how each step is veri
 - ⚠️ Lesson: seam 1 had silently deleted `_img_b64` (no test exercised the vision encode path). Restored in adapters + regression checks added (img↔b64 round-trip, grid annotate/encode, live capture) → golden now 29 checks.
 - Rule: one seam per commit, all suites green after each.
 
+### External review round 3 (HeyClicky, sandbox at C:\myclicky-heyclicky) ✅ PORTED
+- [x] Task-generation guard: delayed task continuations can no longer advance a *newer* task.
+- [x] Approval `expires_at` enforced at answer time (race before the Tk expiry timer).
+- [x] Every `key` action and the search **Enter** now always ask, even in auto-click mode.
+- [x] Honest auto-click status text + 5 new policy tests (suite sections 10-14).
+- Reviewed, independently re-tested, ported; no rejected idea re-introduced.
+
 ### Cross-cutting test upgrades
 - [ ] Adversarial screen text (OCR/screenshot/model output) never becomes a command.
 - [ ] Out-of-range endpoints, wrong-length arrays, NaN, edge points, misleading labels, DPI/multi-monitor mapping, verifier exceptions.
