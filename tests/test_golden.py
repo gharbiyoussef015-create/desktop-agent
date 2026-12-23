@@ -197,6 +197,31 @@ def _():
         pass
 
 
+@check("vision helpers: img->b64 roundtrip, grid annotate, grid b64")
+def _():
+    import base64
+    import io
+
+    from PIL import Image
+
+    img = Image.new("RGB", (320, 200), "white")
+    b64 = mc._img_b64(img)
+    back = Image.open(io.BytesIO(base64.b64decode(b64)))
+    assert back.size == (320, 200), back.size
+    grid = mc.annotate_grid(img)
+    assert grid.size == (320, 200)
+    grid_b64 = mc.make_grid_b64(b64)
+    assert Image.open(io.BytesIO(base64.b64decode(grid_b64))).size == (320, 200)
+
+
+@check("adapters: capture returns image + original size")
+def _():
+    from adapters import capture_screen
+
+    img, size = capture_screen(max_width=400)
+    assert img.width <= 400 and size[0] >= 400, (img.size, size)
+
+
 @check("policy: approval decision table")
 def _():
     from policy import needs_approval

@@ -65,6 +65,11 @@ from theme import (  # look & feel
     TRANSPARENT_KEY,
 )
 from ui import NotchUI  # notch shell, transcript, composer, marker
+from adapters import (  # hardware/model adapters
+    capture_screen,
+    img_to_b64,
+    ollama_chat,
+)
 
 
 import mss
@@ -152,22 +157,13 @@ HOTKEY_ID_VOICE = 2          # Ctrl+Alt+V: voice (toggle record/stop+transcribe)
 
 
 def screenshot_image(max_width=MAX_WIDTH):
-    """Grab the primary screen as a PIL image, shrunk to max_width.
+    """Primary screen as (PIL image, original size) - adapters.py does the work."""
+    return capture_screen(max_width)
 
-    Returns (img, (original_width, original_height)). Keeping the image in
-    memory (Step 3) avoids the PNG encode -> base64 -> decode round-trip
-    that used to happen before we even knew if vision would be needed.
-    """
-    with mss.mss() as sct:
-        shot = sct.grab(sct.monitors[1])                 # primary monitor
-        png_bytes = mss.tools.to_png(shot.rgb, shot.size)
 
-    img = Image.open(io.BytesIO(png_bytes))
-    original_size = img.size
-    if max_width and img.width > max_width:              # <-- speed tweak
-        ratio = max_width / img.width
-        img = img.resize((max_width, int(img.height * ratio)), Image.LANCZOS)
-    return img, original_size
+def _img_b64(img):
+    """PIL image -> base64 PNG (one encode step, in adapters.py)."""
+    return img_to_b64(img)
 
 
 def screenshot_as_base64(max_width=MAX_WIDTH):
@@ -228,84 +224,13 @@ class _Timing:
 
 
 def ask_ollama(messages, model=None, temperature=0.2):
-    """Send the conversation (screenshot inside) to Ollama. Returns answer text."""
-    payload = {
-        "model": model or MODEL,
-        "messages": messages,
-        "stream": False,
-        "think": False,                  # direct answer, no long internal reasoning
-        "keep_alive": KEEP_ALIVE,        # stay loaded in RAM for 30 min
-        "options": {"temperature": temperature, "num_ctx": NUM_CTX},
-    }
-
-    _call_t0 = time.perf_counter()
-    try:
-        response = requests.post(
-            OLLAMA_URL, json=payload, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT)
-        )
-    except requests.exceptions.ConnectionError:
-        raise FriendlyError(
-            "I can't reach Ollama on your computer.\n\n"
-            "How to fix it:\n"
-            "1. Open the Start menu and launch 'Ollama' (or run: ollama serve).\n"
-            "2. Wait until it is listening on http://localhost:11434\n"
-            "3. Then press Ctrl+Alt+C again.\n\n"
-            "Tip: check it works by opening http://localhost:11434 in your browser."
-        )
-    except requests.exceptions.Timeout:
-        raise FriendlyError(
-            "Ollama is running but did not answer in time.\n\n"
-            "The first request loads the model into memory (roughly 4-6 GB RAM), "
-            "which can take a minute on this PC. Try again — with keep_alive it "
-            "should stay loaded for the next 30 minutes."
-        )
-    except requests.exceptions.RequestException as error:
-        raise FriendlyError("Could not talk to Ollama.\n\nDetails: {}".format(error))
-
-    if response.status_code == 404:
-        raise FriendlyError(
-            "The model '{}' is not installed in Ollama.\n\n"
-            "Open a terminal and run this once:\n\n"
-            "    ollama pull {}\n\n"
-            "Then try again.".format(model or MODEL, model or MODEL)
-        )
-    if response.status_code != 200:
-        raise FriendlyError(
-            "Ollama returned an error (HTTP {}).\n\n{}".format(
-                response.status_code, response.text[:600]
-            )
-        )
-
-    try:
-        data = response.json()
-    except ValueError:
-        raise FriendlyError(
-            "Ollama sent something that is not valid JSON:\n\n" + response.text[:600]
-        )
-
-    if TIMING_ENABLED:   # record Ollama's own timings (ns -> ms); omit absent fields
-        ctx = _timing_ctx.get()
-        if ctx is not None:
-            entry = {}
-            for field in ("total_duration", "load_duration", "prompt_eval_duration", "eval_duration"):
-                if isinstance(data.get(field), (int, float)):
-                    entry[field.replace("_duration", "_ms")] = round(data[field] / 1e6, 1)
-            entry["wall_ms"] = round((time.perf_counter() - _call_t0) * 1000, 1)
-            # token COUNTS only (never content): lets us see image-token cost
-            for field in ("prompt_eval_count", "eval_count"):
-                if isinstance(data.get(field), int):
-                    entry[field.replace("_count", "_tokens")] = data[field]
-            ctx.ollama.append(entry)
-
-    answer = (data.get("message") or {}).get("content", "").strip()
-    if not answer:
-        raise FriendlyError(
-            "The model sent back an empty answer.\n\n"
-            "Usually this means the model is not a vision model. "
-            "Run this to switch to the right one:\n\n"
-            "    ollama pull {}".format(MODEL)
-        )
-    return answer
+    """Send a chat request to the local Ollama (adapters.py does the HTTP)."""
+    return ollama_chat(
+        messages, model=model or MODEL, url=OLLAMA_URL,
+        temperature=temperature, num_ctx=NUM_CTX, keep_alive=KEEP_ALIVE,
+        connect_timeout=CONNECT_TIMEOUT, read_timeout=READ_TIMEOUT,
+        timing_ctx=_timing_ctx.get() if TIMING_ENABLED else None,
+    )
 
 
 # ---------------------------------------------------------------------------
