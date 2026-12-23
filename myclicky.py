@@ -42,6 +42,7 @@ from commands import (  # pure command layer (no GUI, no disk)
     _normalize_name,
     _parse_point_answer,
     parse_task,
+    safe_calculate,
 )
 from resolvers import (  # deterministic on-screen resolvers
     _ocr_locate,
@@ -427,9 +428,12 @@ class MemoryStore:
             return self.conn.execute("DELETE FROM memories WHERE id = ?", (mem_id,)).rowcount
 
     def delete_matching(self, query):
+        normalized = _normalize_name(query)
+        if not normalized:
+            return 0   # an empty normalized query would match everything
         removed = 0
         for mem_id, _kind, key, value, _c, _e in self.all():
-            if _normalize_name(query) in _normalize_name(key + " " + value):
+            if normalized in _normalize_name(key + " " + value):
                 removed += self.delete(mem_id)
         return removed
 
@@ -533,6 +537,7 @@ def _app_stems_for_query(query):
         "brave": {"brave"}, "chrome": {"chrome"}, "googlechrome": {"chrome"},
         "vscode": {"code"}, "visualstudiocode": {"code"},
         "discord": {"discord"}, "spotify": {"spotify"}, "firefox": {"firefox"},
+        "calculator": {"calculator", "calculatorapp"},
         "microsoftedge": {"msedge"}, "edge": {"msedge"}, "code": {"code"},
     }.get(qnorm, set())
     return stems
@@ -653,12 +658,77 @@ def _close_app_or_window(query):
     return "closed {} window(s): {}{}".format(len(titles), shown, suffix)
 
 
+def _installed_shell_apps():
+    """List Windows' registered app names and identifiers, without launching them."""
+    import comtypes.client
+
+    shell = comtypes.client.CreateObject("Shell.Application", dynamic=True)
+    folder = shell.NameSpace("shell:AppsFolder")
+    if folder is None:
+        return []
+    items = folder.Items()
+    return [(items.Item(i).Name, items.Item(i).Path) for i in range(items.Count)]
+
+
+def _find_packaged_app(query):
+    """Match an exact installed-app name to a safe Windows package identifier."""
+    name = query.strip().casefold()
+    try:
+        apps = _installed_shell_apps()
+    except Exception:
+        return None  # preserve existing launch methods if the Windows catalog fails
+    ids = {
+        app_id for display, app_id in apps
+        if isinstance(display, str) and display.strip().casefold() == name
+        and isinstance(app_id, str)
+        and re.fullmatch(r"[A-Za-z0-9._-]+_[A-Za-z0-9]+![A-Za-z0-9._-]+", app_id)
+    }
+    if len(ids) > 1:
+        raise FriendlyError("More than one installed app is named '{}'. "
+                            "Please use a distinct app name.".format(query))
+    if ids:
+        return ("packaged", "shell:AppsFolder\\" + ids.pop())
+    return None
+
+
+def _shortcut_identity(path):
+    """Read a shortcut's destination without executing it."""
+    try:
+        import comtypes.client
+
+        shell = comtypes.client.CreateObject("WScript.Shell", dynamic=True)
+        shortcut = shell.CreateShortcut(str(path))
+        target = shortcut.TargetPath
+        if not target:
+            return None
+        return (os.path.normcase(os.path.normpath(target)), shortcut.Arguments,
+                os.path.normcase(os.path.normpath(shortcut.WorkingDirectory or "")))
+    except Exception:
+        return None
+
+
+def _choose_shortcut(query, matches):
+    """Select one match, or refuse to guess between distinct destinations."""
+    unique = {str(path).casefold(): path for path in matches}
+    paths = sorted(unique.values(), key=lambda path: str(path).casefold())
+    if not paths:
+        return None
+    if len(paths) > 1:
+        identities = [_shortcut_identity(path) for path in paths]
+        if any(identity is None for identity in identities) or len(set(identities)) != 1:
+            names = sorted({path.stem for path in paths}, key=str.casefold)
+            examples = ", ".join(names[:5])
+            raise FriendlyError("I found multiple apps matching '{}': {}. "
+                                "Please give a more specific app name.".format(query, examples))
+    return ("shortcut", str(paths[0]))
+
+
 def _find_app(query):
     """Find how to launch an app by name. Returns (kind, target) or None.
 
-    kind is "shortcut" (.lnk via os.startfile), "exe" (path via Popen),
-    or "protocol" (uri via os.startfile). Search order: Start Menu
-    shortcuts -> PATH -> Windows App Paths registry -> protocols.
+    Exact Start Menu shortcuts and registered packaged apps take precedence;
+    then partial shortcuts, PATH, App Paths registry and known protocols.
+    Packaged targets come only from Windows' app catalog, not model output.
     """
     q = (query or "").strip().strip("'\"")
     qnorm = _normalize_name(q)
@@ -672,18 +742,31 @@ def _find_app(query):
         base = Path(os.environ.get(env, "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
         if base.is_dir():
             roots.append(base)
-    best = None
+    exact, aliases, prefixes, contains = [], [], [], []
     for root in roots:
         for lnk in root.rglob("*.lnk"):
             n = _normalize_name(lnk.stem)
-            if n == qnorm or n == stem:
-                return ("shortcut", str(lnk))
-            if n.startswith(qnorm) or n.startswith(stem):
-                best = best or ("shortcut", str(lnk))
-            elif qnorm in n and best is None:
-                best = ("shortcut", str(lnk))
-    if best:
-        return best
+            if n == qnorm:
+                exact.append(lnk)
+            elif n == stem:
+                aliases.append(lnk)
+            elif len(qnorm) >= 3 and (n.startswith(qnorm) or n.startswith(stem)):
+                prefixes.append(lnk)
+            elif len(qnorm) >= 3 and qnorm in n:
+                contains.append(lnk)
+    for matches in (exact, aliases):
+        selected = _choose_shortcut(q, matches)
+        if selected:
+            return selected
+
+    # Exact installed packaged-app names beat fuzzy shortcut matches.
+    packaged = _find_packaged_app(q)
+    if packaged:
+        return packaged
+    for matches in (prefixes, contains):
+        selected = _choose_shortcut(q, matches)
+        if selected:
+            return selected
 
     # 2) On PATH (e.g. `code` for VS Code)
     for candidate in (q, stem, stem + ".exe"):
@@ -785,7 +868,7 @@ def _find_known_path(query):
     return best
 
 
-def _launch_app(query):
+def _launch_app(query, found=None):
     """Launch an app by name via Windows. Returns a human-readable string.
 
     Focus-first: if the app already has a window open, bring THAT window to
@@ -799,18 +882,18 @@ def _launch_app(query):
     if focused:
         return "focused existing window '{}' (no new window opened)".format(focused)
 
-    found = _find_app(query)
+    if found is None:
+        found = _find_app(query)
     if not found:
         raise FriendlyError(
             "I couldn't find an app named '{}'.\n\n"
-            "Make sure it's installed (it needs a Start Menu shortcut or an "
-            "App Paths entry), and try its exact display name, "
+            "Make sure it's installed, and try its exact display name, "
             "e.g. 'Visual Studio Code' instead of 'VS Code'.".format(query)
         )
     kind, target = found
     if kind == "exe":
         subprocess.Popen([target], close_fds=True)
-    else:                       # shortcut or protocol: let Windows shell open it
+    else:                       # shortcut, registered app or known protocol
         os.startfile(target)
     return "launched '{}' via {}: {}".format(query, kind, target)
 
@@ -846,7 +929,7 @@ class MyClickyHybrid(NotchUI):
         self.task_steps = []           # Phase 4: remaining (action, arg) steps
         self.task_total = 0
         self.task_running = False
-        self.confirm_var = tk.BooleanVar(value=True)   # Phase 3 toggle: ask before clicking?
+        self.confirm_var = tk.BooleanVar(value=True)   # ask before typing? clicks always ask
         self.memory_var = tk.BooleanVar(value=False)   # Slice E: off by default
         self.memory = None                            # MemoryStore when enabled
 
@@ -856,7 +939,12 @@ class MyClickyHybrid(NotchUI):
         self.root.after(100, self._poll_events)
 
     # ---- building -----------------------------------------------------------
+    def _bring_notch_forward(self, hwnd):
+        """Focus the notch only after the user explicitly opens its composer."""
+        _bring_to_front(hwnd)
+
     def _show_window(self):
+        self._capture_hidden = False
         self.root.deiconify()
         self.root.attributes("-topmost", True)
         self.root.lift()
@@ -874,10 +962,13 @@ class MyClickyHybrid(NotchUI):
         self.set_answer("Taking a screenshot...")
         self.status.configure(text="Capturing your screen...")
         self.root.update_idletasks()
+        self._capture_hidden = True
         self.root.withdraw()                       # hide so we don't photograph ourselves
-        self.root.after(300, self._capture_now)
+        self.root.after(300, self._capture_now, self._order_gen)
 
-    def _capture_now(self):
+    def _capture_now(self, gen=None):
+        if gen is not None and (gen != self._order_gen or self._stopped):
+            return   # Stop/new order invalidated this delayed screenshot
         try:
             image_b64, _orig_size = screenshot_as_base64()
         except Exception as error:
@@ -934,13 +1025,37 @@ class MyClickyHybrid(NotchUI):
 
         if kind == "task":
             self.start_task()
+        elif kind == "help":
+            self._input_clear()
+            self._append("assistant", "I can launch installed apps, point at or click controls, "
+                         "answer questions about your screen, calculate arithmetic, and run "
+                         "semicolon-separated steps. Try 'launch Calculator' or 'calculate 12 * 3'. "
+                         "Use Stop to cancel; check each approval before saying Yes.")
+            self.status.configure(text="Ready.")
+        elif kind == "calculate":
+            self._input_clear()
+            try:
+                result = safe_calculate(arg)
+            except FriendlyError as error:
+                self._append("error", str(error))
+                self.status.configure(text="Calculation not completed.")
+            else:
+                display = str(result) if isinstance(result, int) else format(result, ".12g")
+                self._append("assistant", "{} = {}".format(arg, display))
+                self.status.configure(text="Calculation complete — no model needed.")
         elif kind == "launch":
             self._do_launch(arg)
         elif kind == "open_or_launch":
             verb, target = arg
-            known = _find_known_path(target)
-            if _find_app(target):
-                self._do_launch(target)
+            try:
+                app = _find_app(target)
+            except FriendlyError as error:
+                self.set_answer(str(error))
+                self.status.configure(text="Please choose a more specific app name.")
+                return
+            known = None if app else _find_known_path(target)
+            if app:
+                self._do_launch(target, found=app)
             elif known:
                 self._input_clear()
 
@@ -981,13 +1096,13 @@ class MyClickyHybrid(NotchUI):
             # answer-ready state, but a fresh look is the default.)
             self.capture()
 
-    def _do_launch(self, target):
+    def _do_launch(self, target, found=None):
         self._input_clear()
         if not target:
             self.status.configure(text="Type an app name after 'launch', e.g. 'launch Brave'.")
             return
         try:
-            result = _launch_app(target)
+            result = _launch_app(target, found=found)
         except Exception as error:
             self.set_answer(str(error))
             self.status.configure(text="Launch failed: {}".format(target))
@@ -1454,10 +1569,16 @@ class MyClickyHybrid(NotchUI):
             self._perform_action("launch " + arg, do_launch)
             return
 
-        if action == "open" and _find_app(arg):
+        if action == "open":
+            try:
+                app = _find_app(arg)
+            except FriendlyError as error:
+                self._abort_task("Task aborted at step {}: {}".format(n, error))
+                return
+        if action == "open" and app:
             # 'open Brave' inside a task = launch/focus by name, not icon-hunting
             try:
-                result = _launch_app(arg)
+                result = _launch_app(arg, found=app)
             except Exception as error:
                 self._abort_task("Task aborted at step {} (open {}):\n\n{}".format(n, arg, error))
                 return
@@ -1530,6 +1651,8 @@ class MyClickyHybrid(NotchUI):
             self.rec_stream = None
             self.rec_frames = []
         self._abort_task("⏹ Stopped. Nothing else will run.")
+        if getattr(self, "_capture_hidden", False):
+            self._show_window()   # do not leave the notch hidden after Stop
 
     # ---- Phase 2: point at something on screen --------------------------------
     def point_at(self, mode="point", target_override=None, wants_open=False):
@@ -1558,6 +1681,7 @@ class MyClickyHybrid(NotchUI):
         self.set_answer("Taking a screenshot...")
         self.status.configure(text="Locating: {}".format(target))
         self.root.update_idletasks()
+        self._capture_hidden = True
         self.root.withdraw()                       # hide so we don't photograph ourselves
         # Pass target/mode/gen explicitly (no shared state): a superseding
         # order must never change what the older, in-flight step is doing.
@@ -1611,6 +1735,13 @@ class MyClickyHybrid(NotchUI):
         token = _timing_ctx.set(ctx) if ctx else None
         outcome = "error"
         try:
+            def current():
+                return not self._stopped and gen == self._order_gen
+
+            if not current():
+                outcome = "cancelled"
+                return
+            self.events.put(("progress", ("Checking accessible controls...", gen)))
             # Resolver chain (spec order): 1) UI Automation by control name
             # — exact + instant. 2) Windows OCR word match (~0.4s).
             # 3) Vision fallback: qwen3.5:4b reads a drawn grid, then a
@@ -1624,10 +1755,14 @@ class MyClickyHybrid(NotchUI):
                 point = ctx.stage("uia", _do_uia) if ctx else _uia_locate(target, sw, sh)
             except Exception:
                 point = None
+            if not current():
+                outcome = "cancelled"
+                return
             if point and ctx:
                 ctx.path = "uia"
 
             if not point:
+                self.events.put(("progress", ("Reading visible screen text...", gen)))
                 def _do_ocr():
                     p = _ocr_locate(target, clean_b64)   # resolver 2: OCR text
                     if p:   # zoom-crop re-read tightens small-text centers
@@ -1641,10 +1776,14 @@ class MyClickyHybrid(NotchUI):
                     point = ctx.stage("ocr", _do_ocr) if ctx else _do_ocr()
                 except Exception:
                     point = None
+                if not current():
+                    outcome = "cancelled"
+                    return
                 if point and ctx:
                     ctx.path = "ocr"
 
             if not point:
+                self.events.put(("progress", ("Looking at the screenshot with the local model...", gen)))
                 # Vision invoked: NOW draw the grid (in memory, no round-trip).
                 # Full resolution (1920) for precision — the 1280 shrink was
                 # measured faster but the user preferred the sharper aim.
@@ -1652,6 +1791,9 @@ class MyClickyHybrid(NotchUI):
                     return ask_ollama_point_grid(_img_b64(annotate_grid(screen_img)), target)
 
                 point = ctx.stage("vision_full", _do_vision_full) if ctx else _do_vision_full()
+                if not current():
+                    outcome = "cancelled"
+                    return
                 if ctx:
                     ctx.path = "vision"
                 # Crop refinement: zoom into a 600x600 window around the
@@ -1757,9 +1899,30 @@ class MyClickyHybrid(NotchUI):
             return True
 
         m = re.match(r"^forget\s+(.+)", text, re.IGNORECASE)
-        if m and self.memory is not None:
-            removed = self.memory.delete_matching(m.group(1))
-            self._append("status", "🧠 Forgot {} entr{}.".format(removed, "y" if removed == 1 else "ies"))
+        if m:
+            if self.memory is None:
+                self._append("status", "Memory is off - tick ☐ Memory first.")
+                return True
+            query = m.group(1).strip()
+            normalized = _normalize_name(query)
+            if not normalized:
+                self._append("error", "Please give a specific memory to forget.")
+                return True
+            store = self.memory
+            ids = [mem_id for mem_id, _kind, key, value, _c, _e in store.all()
+                   if normalized in _normalize_name(key + " " + value)]
+            if not ids:
+                self._append("status", "🧠 No memories matched '{}'.".format(query))
+                return True
+
+            def do_forget():
+                if self.memory is not store:
+                    raise FriendlyError("Memory changed before approval; nothing was deleted.")
+                removed = sum(store.delete(mem_id) for mem_id in ids)
+                self._append("status", "🧠 Forgot {} entr{}.".format(removed, "y" if removed == 1 else "ies"))
+
+            self._perform_action("forget {} memor{} matching {!r}".format(
+                len(ids), "y" if len(ids) == 1 else "ies", query), do_forget, high_impact=True)
             return True
 
         m = re.match(r"^remember(?: that)?\s+(.+)", text, re.IGNORECASE)
@@ -1775,11 +1938,11 @@ class MyClickyHybrid(NotchUI):
 
     def _on_confirm_toggle(self):
         if self.confirm_var.get():
-            self.status.configure(text="✅ Confirmation ON — I'll ask before every click.")
+            self.status.configure(text="✅ Typing confirmation ON — clicks, task keys and search Enter always ask.")
         else:
             self.status.configure(
-                text="⚡ AUTO-CLICK ON — ordinary clicks run automatically; keyboard actions and "
-                     "recognized risky actions still ask. Mouse to top-left = emergency abort."
+                text="⚡ Typing can run automatically. All clicks, task keys and search Enter still ask; "
+                     "mouse to top-left = emergency abort."
             )
 
     @staticmethod
@@ -1945,9 +2108,21 @@ class MyClickyHybrid(NotchUI):
             pyautogui.doubleClick(px, py)
         else:
             pyautogui.click(px, py)
-        time.sleep(0.8)
-        after_img, _ = screenshot_image(max_width=None)
-        verified = self._region_changed(before_img, after_img, region)
+        # Do not block Tk during the verification wait: Stop and new orders
+        # must remain responsive, and a stale verifier must not touch them.
+        self.busy = True
+        self.status.configure(text="Checking click outcome...")
+        self.root.after(800, self._finish_click_verification, self._order_gen,
+                        label, px, py, wants_open, before_img, region)
+
+    def _finish_click_verification(self, gen, label, px, py, wants_open, before_img, region):
+        if self._stopped or gen != self._order_gen:
+            return
+        try:
+            after_img, _ = screenshot_image(max_width=None)
+            verified = self._region_changed(before_img, after_img, region)
+        except Exception:
+            verified = None   # the click happened; its outcome is unknown
         verb = "Double-clicked" if wants_open else "Clicked"
         if verified is True:
             check = "✅ verified (screen changed)"
@@ -1961,10 +2136,16 @@ class MyClickyHybrid(NotchUI):
         if verified is True:
             if self.task_running:
                 self._schedule_task_step(700)
+            else:
+                self.busy = False
+                self._set_buttons(True)
         elif self.task_running:
             # Unknown outcome: STOP instead of marching on (the next step
             # could act on a screen that never changed as expected).
             self._abort_task(check + "\n\nTask stopped so you can inspect.")
+        else:
+            self.busy = False
+            self._set_buttons(True)
 
     @staticmethod
     def _region_changed(before_img, after_img, region, threshold=0.002):
@@ -2017,6 +2198,12 @@ class MyClickyHybrid(NotchUI):
                     self.busy = False
                     self._set_buttons(True)
                     continue
+                if kind == "progress":
+                    message, gen = value
+                    if gen == self._order_gen and not self._stopped:
+                        self.status.configure(text=message)
+                        self._update_indicator()
+                    continue   # progress must not clear the busy state
                 if kind == "answer":
                     answer_text, gen = value
                     if gen != self._order_gen:

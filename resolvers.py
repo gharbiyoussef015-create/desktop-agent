@@ -54,6 +54,23 @@ def make_grid_b64(clean_b64):
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _unique_location(candidates, width, height):
+    """Return a strong unique location, not an arbitrary tied occurrence.
+
+    Candidates are (score, x_fraction, y_fraction, label). Near-identical
+    rectangles from different accessibility/OCR providers count as one.
+    """
+    if not candidates or width <= 0 or height <= 0:
+        return None
+    best = max(candidates, key=lambda candidate: candidate[0])
+    for score, x, y, _label in candidates:
+        if score >= best[0] - 2 and (
+            abs(x - best[1]) * width > 16 or abs(y - best[2]) * height > 16
+        ):
+            return None
+    return (best[1], best[2], best[3][:40])
+
+
 def _uia_locate(target, screen_w, screen_h):
     """Resolve a target via Windows UI Automation. (x_frac, y_frac, label)|None
 
@@ -105,10 +122,10 @@ def _uia_locate(target, screen_w, screen_h):
         return None
     windows.sort(key=lambda w: 0 if w.handle == fg else 1)
 
-    deadline = time.time() + 6
-    best = None   # (score, x_frac, y_frac, label)
+    deadline = time.monotonic() + 6
+    candidates = []   # (score, x_frac, y_frac, label)
     for win in windows:
-        if time.time() > deadline:
+        if time.monotonic() > deadline:
             break
         try:
             if "My-Clicky" in (win.window_text() or ""):
@@ -119,13 +136,14 @@ def _uia_locate(target, screen_w, screen_h):
             continue
 
         nodes = 0
+        window_candidates = []
         stack = []
         try:
             stack.extend(reversed(win.children()))
         except Exception:
             continue
         while stack:
-            if nodes > 2500 or (nodes % 200 == 0 and time.time() > deadline):
+            if nodes > 2500 or (nodes % 200 == 0 and time.monotonic() > deadline):
                 break
             ctrl = stack.pop()
             nodes += 1
@@ -143,16 +161,17 @@ def _uia_locate(target, screen_w, screen_h):
                     continue
                 name = ctrl.element_info.name or ""
                 s = score(name, ctrl.element_info.control_type)
-                if s >= 50 and (best is None or s > best[0]):
-                    best = (s, cx / screen_w, cy / screen_h, name or target)
-                    if s >= 95:
-                        return (best[1], best[2], best[3][:40])
+                if s >= 50:
+                    window_candidates.append((s, cx / screen_w, cy / screen_h, name or target))
             except Exception:
                 continue
+        if win.handle == fg and window_candidates:
+            # Foreground context beats matches in background windows, but a
+            # tie within that window is not safe to guess.
+            return _unique_location(window_candidates, screen_w, screen_h)
+        candidates.extend(window_candidates)
 
-    if best is None:
-        return None
-    return (best[1], best[2], best[3][:40])
+    return _unique_location(candidates, screen_w, screen_h)
 
 
 def _ocr_locate(target, clean_b64):
@@ -222,7 +241,7 @@ def _ocr_locate(target, clean_b64):
             order.append(key)
         lines[key].append(entry)
 
-    best = None   # (score, x_frac, y_frac, label)
+    candidates = []   # (score, x_frac, y_frac, label)
     for key in order:
         ws = lines[key]
         for i in range(len(ws)):
@@ -247,11 +266,8 @@ def _ocr_locate(target, clean_b64):
                 x1 = max(w[1] + w[3] for w in seq_words); y1 = max(w[2] + w[4] for w in seq_words)
                 cand = (s, ((x0 + x1) / 2) / img_w, ((y0 + y1) / 2) / img_h,
                         " ".join(w[0] for w in seq_words)[:40])
-                if best is None or cand[0] > best[0]:
-                    best = cand
-    if best is None:
-        return None
-    return (best[1], best[2], best[3])
+                candidates.append(cand)
+    return _unique_location(candidates, img_w, img_h)
 
 
 def _ocr_refine(clean_b64, target, coarse):

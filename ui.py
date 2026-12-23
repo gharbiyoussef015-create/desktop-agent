@@ -98,8 +98,11 @@ class NotchUI:
                 # focus from a click alone: force ourselves to the foreground
                 # first, or typing/Escape would go to the app underneath.
                 try:
-                    hwnd = ctypes.windll.user32.GetAncestor(self.root.winfo_id(), 2)  # GA_ROOT
-                    _bring_to_front(hwnd)
+                    get_ancestor = ctypes.windll.user32.GetAncestor
+                    get_ancestor.argtypes = (wintypes.HWND, wintypes.UINT)
+                    get_ancestor.restype = wintypes.HWND
+                    hwnd = get_ancestor(self.root.winfo_id(), 2)  # GA_ROOT
+                    self._bring_notch_forward(hwnd)
                 except Exception:
                     pass
                 try:
@@ -137,8 +140,19 @@ class NotchUI:
             return
         if self.pending_action is not None:
             text, color = "● approval", "#ffb020"
+        elif self.recording:
+            text, color = "● listening", ACCENT
         elif self.task_running or self.busy:
-            text, color = "● busy", ACCENT
+            status = self.status.cget("text").lower() if hasattr(self, "status") else ""
+            if "accessible controls" in status:
+                text = "● controls"
+            elif "screen text" in status:
+                text = "● reading"
+            elif "screenshot with the local model" in status:
+                text = "● looking"
+            else:
+                text = "● working"
+            color = ACCENT
         else:
             text, color = "●", MUTED
         if getattr(self, "_indicator_state", None) != (text, color):
@@ -195,7 +209,7 @@ class NotchUI:
         ).pack(side="right")
 
         tk.Label(self.panel,
-                 text="100% local · Ctrl+Alt+C capture · Ctrl+Alt+V voice",
+                 text="Local AI · web search uses your browser · Ctrl+Alt+V voice",
                  bg=BG, fg=MUTED, font=(FONT, 8)).pack(fill="x", padx=14, pady=(0, 4))
 
         # Confirm-clicks toggle (the detailed/short picker was removed:
@@ -230,9 +244,8 @@ class NotchUI:
             confirm_row, text="🖱 Click confirmation: —", bg=BG, fg=MUTED,
             font=(FONT, 9), anchor="w",
         )
-        self.confirm_label.pack(side="left")
         self.confirm_yes_btn = tk.Button(
-            confirm_row, text="✅ Yes, click it",
+            confirm_row, text="✅ Yes, do it",
             command=lambda: self._answer_click_confirm(True),
             bg=ACCENT, fg="white", activebackground=ACCENT_DARK,
             activeforeground="white", disabledforeground="#6b7280",
@@ -248,6 +261,8 @@ class NotchUI:
             padx=10, pady=4, cursor="hand2", font=(FONT, 9), state="disabled",
         )
         self.confirm_no_btn.pack(side="right", padx=(0, 6))
+        # Buttons reserve their space even when the action label is long.
+        self.confirm_label.pack(side="left", fill="x", expand=True)
 
         # Slice B: a scrollable role-labelled TRANSCRIPT (append-only) instead
         # of one answer that gets overwritten.
@@ -274,16 +289,11 @@ class NotchUI:
         self.answer.configure(state="disabled")
 
         self.set_answer(
-            "Press Ctrl+Alt+C (anywhere) for a quick look, or just type a command below + Enter.\n\n"
-            "I take a screenshot, shrink it, ask the local vision model "
-            "(qwen3.5:4b via Ollama) what it sees, and show the answer here.\n\n"
-            "Type ANY command below and press Enter (or ▶ Do it) — I decide:\n"
-            "explain… / aim at X / click X / open Brave / launch Discord / "
-            "open folder; click Y; type hi\n\n"
-            "TASK mode: type steps separated by ';' and press Task, e.g.\n"
-            "open my-clicky folder; wait 2; click the blue Capture button\n"
-            "Steps: click / open / point <target> · launch/close/focus <app> · "
-            "search <words> · wait <seconds> · type <text> · key <ctrl+c>"
+            "Hi! Tell me what you need, then press ▶ Do it or Enter.\n\n"
+            "Try: launch Calculator · open Brave · point at Settings\n"
+            "For steps, use semicolons: open Brave; wait 2; click search\n\n"
+            "I use a local AI model. Web searches open your browser. "
+            "Voice is reviewed before it runs. Use ⏹ Stop to cancel."
         )
 
         ask_row = tk.Frame(self.panel, bg=BG)
@@ -313,7 +323,6 @@ class NotchUI:
 
         self.status = tk.Label(footer, text="Ready.", bg=BG, fg=MUTED,
                                font=(FONT, 8), anchor="w")
-        self.status.pack(side="left")
 
         tk.Button(
             footer, text="Close", command=self.close,
@@ -329,6 +338,7 @@ class NotchUI:
             font=(FONT, 9, "bold"),
         )
         self.stop_btn.pack(side="right", padx=(0, 6))
+        self.status.pack(side="left", fill="x", expand=True)
 
         # start collapsed (pill) - the panel is hidden, never rebuilt
         self._set_view("collapsed")
@@ -339,11 +349,13 @@ class NotchUI:
         """Append one entry to the transcript (never overwrites old ones)."""
         if not text:
             return
+        at_bottom = self.answer.yview()[1] >= 0.999
         self.answer.configure(state="normal")
         prefix = {"user": "▸ You: ", "approval": "", "error": ""}.get(role, "")
         self.answer.insert("end", prefix + text.rstrip() + "\n", role)
         self.answer.configure(state="disabled")
-        self.answer.see("end")
+        if at_bottom:
+            self.answer.see("end")
 
     def set_answer(self, text):
         """Operational messages go into the transcript as status entries."""
@@ -381,9 +393,9 @@ class NotchUI:
     # Every action that can change the system (click, type, key, close,
     # open-file, send) goes through _perform_action. The policy decides
     # whether it runs immediately or waits for an explicit Yes:
-    #   * Confirm-clicks ON  -> clicks always ask
-    #   * high-impact effect -> ALWAYS asks, even in auto-click mode
-    #     (send/delete/pay/post/close/open-file/Enter key/forced)
+    #   * Confirm clicks ON -> clicks and typing ask
+    #   * auto mode OFF-toggle -> ordinary clicks/typing run, but
+    #     high-impact effects, task keys and search Enter always ask
 
     def _show_marker(self, x_frac, y_frac, label, duration_ms=5000):
         """Draw a red target circle (+label) fullscreen for a few seconds."""

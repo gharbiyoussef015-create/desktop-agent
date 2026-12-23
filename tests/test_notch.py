@@ -53,6 +53,15 @@ pump(root, 0.2)
 assert app.pill.winfo_ismapped() and not app.panel.winfo_ismapped()
 print("2) PASS expand/collapse toggles views; widgets persist")
 
+# Explicit expansion requests keyboard focus, without approving an action.
+from unittest.mock import patch
+with patch.object(mod, "_bring_to_front") as bring_forward:
+    app._set_view("expanded", focus_composer=True)
+    assert bring_forward.call_count == 1, "composer focus skipped foreground helper"
+    assert app.pending_action is None
+app._set_view("collapsed")
+print("2b) PASS explicit expansion reaches foreground focus helper")
+
 # 3) Escape collapses
 app._set_view("expanded")
 pump(root, 0.2)
@@ -85,6 +94,24 @@ after_scroll = app.answer.yview()[0]
 assert abs(after_scroll - before_scroll) < 0.05, (before_scroll, after_scroll)
 print("5) PASS draft, transcript and scroll position preserved")
 
+# Reading older chat must not jump to the bottom when a new status arrives.
+app.answer.yview_moveto(0.15)
+pump(root, 0.2)
+reading_at = app.answer.yview()[0]
+app._append("status", "new background update")
+pump(root, 0.2)
+assert abs(app.answer.yview()[0] - reading_at) < 0.05
+print("5b) PASS new status preserves scroll while reading history")
+
+# Long status and action labels must not squeeze out Stop or approval buttons.
+app.status.configure(text="Very long progress status " * 12)
+app.confirm_label.configure(text="Very long approval target " * 12)
+pump(root, 0.2)
+assert app.stop_btn.winfo_width() > 25, app.stop_btn.winfo_width()
+assert app.confirm_yes_btn.winfo_width() > 25, app.confirm_yes_btn.winfo_width()
+assert app.confirm_no_btn.winfo_width() > 25, app.confirm_no_btn.winfo_width()
+print("5c) PASS Stop and approval controls retain space")
+
 # 6) pending approval -> indicator, and view changes never approve/cancel
 approved = []
 app._answer_action = lambda *a: approved.append(a)
@@ -110,6 +137,27 @@ print("7) PASS withdraw/restore keeps the view")
 
 app.pending_action = None
 app.stop_all = mod.MyClickyHybrid.stop_all.__get__(app)
+
+# A stopped delayed capture must not run or leave the notch hidden.
+from unittest.mock import patch
+with patch.object(mod, "screenshot_as_base64") as capture:
+    app.capture()
+    assert root.state() == "withdrawn"
+    app.stop_all()
+    pump(root, 0.5)
+    capture.assert_not_called()
+    assert root.state() != "withdrawn", "Stop left the notch hidden"
+print("8) PASS Stop cancels delayed capture and restores notch")
+
+# The same restoration applies when a pending locate is stopped.
+with patch.object(mod, "screenshot_image") as capture:
+    app.point_at("point", target_override="example button")
+    assert root.state() == "withdrawn"
+    app.stop_all()
+    pump(root, 0.5)
+    capture.assert_not_called()
+    assert root.state() != "withdrawn", "Stop left the notch hidden"
+print("9) PASS Stop cancels delayed locate and restores notch")
 root.destroy()
 
 # 8) framed fallback builds cleanly (subprocess with MYCLICKY_FRAMED=1)
@@ -128,6 +176,6 @@ r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True
                    env=env, timeout=120)
 assert r.returncode == 0, r.stderr[-800:]
 assert "framed fallback ok" in r.stdout, r.stdout
-print("8) PASS framed fallback builds and toggles")
+print("10) PASS framed fallback builds and toggles")
 
 print("\nALL NOTCH TESTS PASSED")

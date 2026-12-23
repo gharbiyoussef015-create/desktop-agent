@@ -59,6 +59,25 @@ def _():
     assert kind == "launch" and arg == "VS Code"
 
 
+@check("skills: local help and safe arithmetic routing")
+def _():
+    assert mc._classify_command("what can you do?") == ("help", "")
+    assert mc._classify_command("calculate (12 + 3) * 2") == ("calculate", "(12 + 3) * 2")
+    assert mc.safe_calculate("(12 + 3) * 2") == 30
+    assert mc.safe_calculate("-5 + 2**3") == 3
+    assert mc.safe_calculate("7 / 2") == 3.5
+
+
+@check("skills: arithmetic rejects commands and unsafe inputs")
+def _():
+    for text in ("__import__('os').system('calc')", "1/0", "2**1000", "1e100", "True", "x+2"):
+        try:
+            mc.safe_calculate(text)
+            raise AssertionError("unsafe expression accepted: " + text)
+        except mc.FriendlyError:
+            pass
+
+
 @check("route: dm flow parses name/app/text")
 def _():
     kind, arg = mc._classify_command("dm omar jbeli on Instagram: hi omar")
@@ -119,6 +138,112 @@ def _():
 def _():
     assert mc._find_app("Brave") is not None
     assert mc._find_app("definitely not an app xyz") is None
+
+
+@check("app: Calculator routes to launch and matches registered package")
+def _():
+    from unittest.mock import patch
+
+    app_id = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+    with patch.object(mc, "_installed_shell_apps", return_value=[("Calculator", app_id)]), \
+         patch.object(mc.Path, "rglob", return_value=[]):
+        assert mc._classify_command("launch Calculator") == ("launch", "Calculator")
+        assert mc._find_packaged_app("calculator") == ("packaged", "shell:AppsFolder\\" + app_id)
+        assert mc._find_app("Calculator") == ("packaged", "shell:AppsFolder\\" + app_id)
+        assert mc._find_packaged_app("Calculator & notepad") is None
+    assert "calculatorapp" in mc._app_stems_for_query("Calculator")
+
+
+@check("app: ambiguous or unsafe package identifiers never launch")
+def _():
+    from unittest.mock import patch
+
+    apps = [("Calculator", "Vendor.One_abc123!App"),
+            ("Calculator", "Vendor.Two_abc123!App")]
+    with patch.object(mc, "_installed_shell_apps", return_value=apps):
+        try:
+            mc._find_packaged_app("Calculator")
+            raise AssertionError("ambiguous app name accepted")
+        except mc.FriendlyError:
+            pass
+    with patch.object(mc, "_installed_shell_apps",
+                      return_value=[("Calculator", "Vendor.App_abc123!App & calc.exe")]):
+        assert mc._find_packaged_app("Calculator") is None
+
+
+@check("app: ambiguous shortcuts fail closed; duplicates can match")
+def _():
+    from unittest.mock import patch
+
+    paths = [Path(r"C:\Apps\Alpha.lnk"), Path(r"C:\Other\Alpine.lnk")]
+    with patch.object(mc, "_shortcut_identity", side_effect=[("first", "", ""), ("second", "", "")]):
+        try:
+            mc._choose_shortcut("Al", paths)
+            raise AssertionError("ambiguous shortcuts were accepted")
+        except mc.FriendlyError as error:
+            assert "Alpha" in str(error) and "Alpine" in str(error)
+    with patch.object(mc, "_shortcut_identity", return_value=("same", "", "")):
+        assert mc._choose_shortcut("Alpha", paths)[0] == "shortcut"
+    with patch.object(mc, "_shortcut_identity", return_value=None):
+        try:
+            mc._choose_shortcut("Alpha", paths)
+            raise AssertionError("unknown destinations were accepted")
+        except mc.FriendlyError:
+            pass
+
+
+@check("app: exact names win; ambiguous partial names do not launch")
+def _():
+    from unittest.mock import patch
+
+    paths = [Path(r"C:\Apps\Paint.lnk"), Path(r"C:\Apps\Paint Pro.lnk"),
+             Path(r"C:\Apps\Paint Plus.lnk")]
+    with patch.object(mc.Path, "is_dir", return_value=True), \
+         patch.object(mc.Path, "rglob", return_value=paths), \
+         patch.object(mc, "_installed_shell_apps", return_value=[]), \
+         patch.object(mc, "_shortcut_identity", side_effect=lambda p: (str(p), "", "")):
+        assert mc._find_app("Paint") == ("shortcut", str(paths[0]))
+        try:
+            mc._find_app("Pain")
+            raise AssertionError("ambiguous partial name was accepted")
+        except mc.FriendlyError as error:
+            assert "Paint" in str(error)
+
+
+@check("app: packaged launch uses only resolved Windows identifier")
+def _():
+    from unittest.mock import patch
+
+    target = "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+    with patch.object(mc, "_focus_existing_window", return_value=None), \
+         patch.object(mc, "_find_app", return_value=("packaged", target)), \
+         patch.object(mc.os, "startfile") as startfile, \
+         patch.object(mc.subprocess, "Popen") as popen:
+        assert "launched" in mc._launch_app("Calculator")
+        startfile.assert_called_once_with(target)
+        popen.assert_not_called()
+
+
+@check("app: Brave launch dispatch and Calculator focus stay intact")
+def _():
+    from unittest.mock import patch
+
+    found = mc._find_app("Brave")
+    assert found is not None
+    with patch.object(mc, "_focus_existing_window", return_value=None), \
+         patch.object(mc.os, "startfile") as startfile, \
+         patch.object(mc.subprocess, "Popen") as popen:
+        assert "launched" in mc._launch_app("Brave")
+        if found[0] == "exe":
+            popen.assert_called_once_with([found[1]], close_fds=True)
+            startfile.assert_not_called()
+        else:
+            startfile.assert_called_once_with(found[1])
+            popen.assert_not_called()
+    with patch.object(mc, "_focus_existing_window", return_value="Calculator"), \
+         patch.object(mc, "_find_app") as finder:
+        assert "focused" in mc._launch_app("Calculator")
+        finder.assert_not_called()
 
 
 # --- coordinate validation (Step 2) ----------------------------------------
@@ -197,6 +322,48 @@ def _():
         pass
 
 
+@check("recognition: duplicate labels fall back instead of guessing")
+def _():
+    from resolvers import _unique_location
+
+    first = (100, 0.25, 0.25, "Search")
+    duplicate = (100, 0.252, 0.25, "Search")
+    other = (100, 0.75, 0.25, "Search")
+    assert _unique_location([first, duplicate], 1000, 1000) == (0.25, 0.25, "Search")
+    assert _unique_location([first, other], 1000, 1000) is None
+    assert _unique_location([first, (85, 0.75, 0.25, "Search settings")], 1000, 1000) == (0.25, 0.25, "Search")
+    assert _unique_location([], 1000, 1000) is None
+
+
+@check("recognition: UIA ambiguous controls never select the first")
+def _():
+    import types
+    from unittest.mock import patch
+    import resolvers
+
+    class Control:
+        def __init__(self, x):
+            self.element_info = types.SimpleNamespace(name="Search", control_type="Button")
+            self.x = x
+        def children(self):
+            return []
+        def rectangle(self):
+            return types.SimpleNamespace(left=self.x, top=10, right=self.x + 40, bottom=40)
+
+    class Window:
+        handle = 123
+        def window_text(self): return "Fixture"
+        def class_name(self): return "FixtureClass"
+        def children(self): return [Control(100), Control(500)]
+
+    desktop = types.SimpleNamespace(windows=lambda: [Window()])
+    fake_uia = types.SimpleNamespace(Desktop=lambda **kwargs: desktop)
+    windll = types.SimpleNamespace(user32=types.SimpleNamespace(GetForegroundWindow=lambda: 123))
+    with patch.dict(sys.modules, {"pywinauto": fake_uia}), \
+         patch.object(resolvers.ctypes, "windll", windll):
+        assert resolvers._uia_locate("Search button", 1000, 800) is None
+
+
 @check("vision helpers: img->b64 roundtrip, grid annotate, grid b64")
 def _():
     import base64
@@ -226,7 +393,7 @@ def _():
 def _():
     from policy import needs_approval
     assert needs_approval(confirm_on=True, is_click=True)          # confirm + click
-    assert not needs_approval(confirm_on=False, is_click=True)     # auto click
+    assert not needs_approval(confirm_on=False, is_click=True)     # auto mode: ordinary click
     assert needs_approval(confirm_on=False, high_impact=True)      # auto + risky
     assert needs_approval(confirm_on=False, force_confirm=True)    # forced one-shot
     assert not needs_approval(confirm_on=False, is_effect=True)    # auto typing

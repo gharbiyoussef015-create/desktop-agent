@@ -4,8 +4,10 @@ No GUI, no disk, no model calls - safe to import anywhere and easy to test.
 (First seam of the modular refactor; myclicky.py re-exports these names so
 existing callers and tests keep working unchanged.)
 """
+import ast
 import json
 import math
+import operator
 import re
 
 
@@ -35,6 +37,12 @@ def _classify_command(text):
         return ("task", t)
 
     low = t.lower()
+
+    if re.fullmatch(r"(?:help|what can you do)[?.!\s]*", low):
+        return ("help", "")
+    m = re.fullmatch(r"(?:calculate|compute)\s+(.+)", t, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        return ("calculate", m.group(1).strip())
 
     # Describe / ask FIRST for the ambiguous "show me what..." phrasing
     if re.match(r"(explain|describe|what|what's|whats|tell me|look at)\b", low):
@@ -92,6 +100,45 @@ def _classify_command(text):
         return ("task", t)   # single-step tasks still go through the runner
 
     return ("ask", t)        # anything else: a question about the screen
+
+
+def safe_calculate(expression):
+    """Evaluate small arithmetic expressions only, without eval or code execution."""
+    text = (expression or "").strip()
+    if not text or len(text) > 80:
+        raise FriendlyError("Please provide a short arithmetic expression, e.g. calculate (12 + 3) * 2.")
+    try:
+        tree = ast.parse(text, mode="eval")
+    except (SyntaxError, ValueError):
+        raise FriendlyError("I couldn't read that calculation. Use numbers and +, -, *, /, %, or **.") from None
+    if sum(1 for _ in ast.walk(tree)) > 40:
+        raise FriendlyError("That calculation is too complex. Please make it shorter.")
+    binary = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+              ast.Div: operator.truediv, ast.Mod: operator.mod, ast.Pow: operator.pow}
+    unary = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+    def read(node):
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            value = node.value
+        elif isinstance(node, ast.UnaryOp) and type(node.op) in unary:
+            value = unary[type(node.op)](read(node.operand))
+        elif isinstance(node, ast.BinOp) and type(node.op) in binary:
+            left, right = read(node.left), read(node.right)
+            if isinstance(node.op, ast.Pow) and (int(right) != right or not 0 <= right <= 10):
+                raise FriendlyError("Use a whole-number exponent between 0 and 10.")
+            try:
+                value = binary[type(node.op)](left, right)
+            except ZeroDivisionError:
+                raise FriendlyError("I can't divide by zero.") from None
+            except (ArithmeticError, ValueError):
+                raise FriendlyError("I couldn't calculate that safely.") from None
+        else:
+            raise FriendlyError("I can calculate numbers, not names, functions, or commands.")
+        if not isinstance(value, (int, float)) or not math.isfinite(value) or abs(value) > 1e12:
+            raise FriendlyError("That number is too large or isn't finite.")
+        return value
+
+    return read(tree.body)
 
 
 def _parse_point_answer(answer, target):

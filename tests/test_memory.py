@@ -28,6 +28,8 @@ assert not any("temporary" in h for h in hits), "expired memory was returned"
 print("1) PASS add/search, expired entries purged")
 
 # 2) individual delete
+assert store.delete_matching("!!!") == 0
+assert any("VS Code" in m[3] for m in store.all()), "blank match deleted all memories"
 assert store.delete(a) == 1
 assert all("VS Code" not in m[3] for m in store.all())
 print("2) PASS individual delete")
